@@ -1,0 +1,829 @@
+//! Native Windows audio engine built on `Windows.Media.Playback.MediaPlayer`.
+//!
+//! No FFmpeg or external processes are involved: VK stream URLs are opened by
+//! `MediaSource.CreateFromUri` + `MediaPlaybackItem.Create` and decoded by the
+//! system media stack. A dedicated thread owns the `MediaPlayer`; the UI talks to
+//! it through commands and reads lock-free status atomics.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum EngineState {
+    Idle = 0,
+    Resolving = 1,
+    Loading = 2,
+    Buffering = 3,
+    Playing = 4,
+    Paused = 5,
+    Seeking = 6,
+    Ended = 7,
+    Error = 8,
+}
+
+impl EngineState {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Resolving,
+            2 => Self::Loading,
+            3 => Self::Buffering,
+            4 => Self::Playing,
+            5 => Self::Paused,
+            6 => Self::Seeking,
+            7 => Self::Ended,
+            8 => Self::Error,
+            _ => Self::Idle,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Resolving => "Resolving",
+            Self::Loading => "Loading",
+            Self::Buffering => "Buffering",
+            Self::Playing => "Playing",
+            Self::Paused => "Paused",
+            Self::Seeking => "Seeking",
+            Self::Ended => "Ended",
+            Self::Error => "Error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MediaCommand {
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+    Stop,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrackMeta {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover_url: Option<String>,
+    pub duration_ms: i64,
+}
+
+enum AudioCmd {
+    Load {
+        generation: u64,
+        track_id: usize,
+        url: String,
+        meta: TrackMeta,
+    },
+    Play,
+    Pause,
+    Stop,
+    Seek(f64),
+    SetVolume(f32),
+    SetMuted(bool),
+    Dispose,
+}
+
+/// Lock-free status shared between the audio thread and the UI.
+pub struct AudioStatus {
+    state: AtomicU8,
+    position_ms: AtomicI64,
+    duration_ms: AtomicI64,
+    generation: AtomicU64,
+    track_id: AtomicU64,
+    ended_seq: AtomicU64,
+    failed_seq: AtomicU64,
+    opened_seq: AtomicU64,
+    error: Mutex<Option<String>>,
+    media_cmds: Mutex<VecDeque<MediaCommand>>,
+}
+
+impl Default for AudioStatus {
+    fn default() -> Self {
+        Self {
+            state: AtomicU8::new(EngineState::Idle as u8),
+            position_ms: AtomicI64::new(0),
+            duration_ms: AtomicI64::new(0),
+            generation: AtomicU64::new(0),
+            track_id: AtomicU64::new(0),
+            ended_seq: AtomicU64::new(0),
+            failed_seq: AtomicU64::new(0),
+            opened_seq: AtomicU64::new(0),
+            error: Mutex::new(None),
+            media_cmds: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl AudioStatus {
+    pub fn state(&self) -> EngineState {
+        EngineState::from_u8(self.state.load(Ordering::Acquire))
+    }
+    pub fn position(&self) -> f64 {
+        self.position_ms.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+    pub fn duration(&self) -> f64 {
+        self.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    pub fn track_id(&self) -> usize {
+        self.track_id.load(Ordering::Acquire) as usize
+    }
+    pub fn ended_seq(&self) -> u64 {
+        self.ended_seq.load(Ordering::Acquire)
+    }
+    pub fn failed_seq(&self) -> u64 {
+        self.failed_seq.load(Ordering::Acquire)
+    }
+    pub fn opened_seq(&self) -> u64 {
+        self.opened_seq.load(Ordering::Acquire)
+    }
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|e| e.clone())
+    }
+    pub fn take_media_commands(&self) -> Vec<MediaCommand> {
+        self.media_cmds
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+    pub fn push_media_command(&self, cmd: MediaCommand) {
+        if let Ok(mut q) = self.media_cmds.lock() {
+            if q.len() < 16 {
+                q.push_back(cmd);
+            }
+        }
+    }
+    pub fn set_state(&self, state: EngineState) {
+        self.state.store(state as u8, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+pub struct NativeAudioEngine {
+    tx: mpsc::Sender<AudioCmd>,
+    pub status: Arc<AudioStatus>,
+}
+
+impl NativeAudioEngine {
+    pub fn start() -> Self {
+        let (tx, rx) = mpsc::channel::<AudioCmd>();
+        let status = Arc::new(AudioStatus::default());
+        let thread_status = status.clone();
+        let _ = std::thread::Builder::new()
+            .name("wavely-audio".into())
+            .spawn(move || engine_thread(rx, thread_status));
+        Self { tx, status }
+    }
+
+    pub fn load(&self, generation: u64, track_id: usize, url: String, meta: TrackMeta) {
+        self.status.set_state(EngineState::Loading);
+        self.status.generation.store(generation, Ordering::Release);
+        self.status
+            .track_id
+            .store(track_id as u64, Ordering::Release);
+        self.status.position_ms.store(0, Ordering::Relaxed);
+        self.status
+            .duration_ms
+            .store(meta.duration_ms, Ordering::Relaxed);
+        if let Ok(mut e) = self.status.error.lock() {
+            *e = None;
+        }
+        let _ = self.tx.send(AudioCmd::Load {
+            generation,
+            track_id,
+            url,
+            meta,
+        });
+    }
+
+    pub fn status(&self) -> &Arc<AudioStatus> {
+        &self.status
+    }
+
+    /// Marks a new load request as resolving before the stream URL is known.
+    pub fn mark_resolving(&self, generation: u64, track_id: usize, duration_ms: i64) {
+        self.status.set_state(EngineState::Resolving);
+        self.status.generation.store(generation, Ordering::Release);
+        self.status
+            .track_id
+            .store(track_id as u64, Ordering::Release);
+        self.status.position_ms.store(0, Ordering::Relaxed);
+        self.status
+            .duration_ms
+            .store(duration_ms.max(0), Ordering::Relaxed);
+        if let Ok(mut e) = self.status.error.lock() {
+            *e = None;
+        }
+    }
+
+    /// Reports a resolution/load error without touching the player.
+    pub fn fail(&self, message: &str) {
+        if let Ok(mut e) = self.status.error.lock() {
+            *e = Some(message.to_string());
+        }
+        self.status.set_state(EngineState::Error);
+    }
+
+    pub fn play(&self) {
+        let _ = self.tx.send(AudioCmd::Play);
+    }
+    pub fn pause(&self) {
+        let _ = self.tx.send(AudioCmd::Pause);
+    }
+    pub fn stop(&self) {
+        let _ = self.tx.send(AudioCmd::Stop);
+    }
+    pub fn seek(&self, seconds: f64) {
+        let _ = self.tx.send(AudioCmd::Seek(seconds.max(0.0)));
+    }
+    pub fn set_volume(&self, v: f32) {
+        let _ = self.tx.send(AudioCmd::SetVolume(v.clamp(0.0, 1.0)));
+    }
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.tx.send(AudioCmd::SetMuted(muted));
+    }
+    pub fn dispose(&self) {
+        let _ = self.tx.send(AudioCmd::Dispose);
+    }
+
+    pub fn take_media_commands(&self) -> Vec<MediaCommand> {
+        self.status.take_media_commands()
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
+    use windows::Media::Core::MediaSource;
+    use windows::Media::Playback::{
+        MediaCommandEnablingRule, MediaPlaybackCommandManager,
+        MediaPlaybackCommandManagerNextReceivedEventArgs,
+        MediaPlaybackCommandManagerPauseReceivedEventArgs,
+        MediaPlaybackCommandManagerPlayReceivedEventArgs,
+        MediaPlaybackCommandManagerPreviousReceivedEventArgs, MediaPlaybackItem,
+        MediaPlaybackState, MediaPlayer, MediaPlayerAudioCategory, MediaPlayerFailedEventArgs,
+    };
+    use windows::Media::{
+        MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
+        SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
+    };
+    use windows::Storage::Streams::RandomAccessStreamReference;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    use windows::core::{HSTRING, IInspectable};
+
+    struct Events {
+        opened: Arc<AtomicU64>,
+        ended: Arc<AtomicU64>,
+        failed: Arc<AtomicU64>,
+        status: Arc<AudioStatus>,
+    }
+
+    struct PlayerCtx {
+        player: MediaPlayer,
+        smtc: Option<SystemMediaTransportControls>,
+        last_smtc_status: i32,
+        opened_seen: u64,
+        ended_seen: u64,
+        failed_seen: u64,
+        opened: Arc<AtomicU64>,
+        ended: Arc<AtomicU64>,
+        failed: Arc<AtomicU64>,
+        awaiting_open: bool,
+        load_generation: u64,
+        volume: f32,
+        muted: bool,
+        seek_target: Option<f64>,
+    }
+
+    fn now_ms(t: TimeSpan) -> i64 {
+        (t.Duration / 10_000).max(0)
+    }
+
+    fn setup_events(
+        player: &MediaPlayer,
+        status: &Arc<AudioStatus>,
+    ) -> (Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let opened = Arc::new(AtomicU64::new(0));
+        let ended = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+        {
+            let ev = Events {
+                opened: opened.clone(),
+                ended: ended.clone(),
+                failed: failed.clone(),
+                status: status.clone(),
+            };
+            let _ = player.MediaOpened(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
+                move |_sender, _args| {
+                    ev.opened.fetch_add(1, Ordering::Release);
+                    Ok(())
+                },
+            ));
+        }
+        {
+            let ev = Events {
+                opened: opened.clone(),
+                ended: ended.clone(),
+                failed: failed.clone(),
+                status: status.clone(),
+            };
+            let _ = player.MediaEnded(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
+                move |_sender, _args| {
+                    ev.ended.fetch_add(1, Ordering::Release);
+                    Ok(())
+                },
+            ));
+        }
+        {
+            let ev = Events {
+                opened: opened.clone(),
+                ended: ended.clone(),
+                failed: failed.clone(),
+                status: status.clone(),
+            };
+            let _ = player.MediaFailed(
+                &TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(
+                    move |_sender, args| {
+                        let msg = args
+                            .unwrap()
+                            .ErrorMessage()
+                            .map(|m| m.to_string())
+                            .unwrap_or_default();
+                        if let Ok(mut slot) = ev.status.error.lock() {
+                            *slot = Some(if msg.is_empty() {
+                                "Не удалось воспроизвести композицию".into()
+                            } else {
+                                format!("Не удалось воспроизвести композицию: {msg}")
+                            });
+                        }
+                        ev.failed.fetch_add(1, Ordering::Release);
+                        Ok(())
+                    },
+                ),
+            );
+        }
+        (opened, ended, failed)
+    }
+
+    fn setup_media_controls(
+        player: &MediaPlayer,
+        status: &Arc<AudioStatus>,
+    ) -> Option<SystemMediaTransportControls> {
+        let st1 = status.clone();
+        if let Ok(cm) = player.CommandManager() {
+            let _ = cm.SetIsEnabled(true);
+            for behavior in [
+                cm.NextBehavior().ok(),
+                cm.PreviousBehavior().ok(),
+                cm.PlayBehavior().ok(),
+                cm.PauseBehavior().ok(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let _ = behavior.SetEnablingRule(MediaCommandEnablingRule::Always);
+            }
+            let s = st1.clone();
+            let _ = cm.NextReceived(&TypedEventHandler::<
+                MediaPlaybackCommandManager,
+                MediaPlaybackCommandManagerNextReceivedEventArgs,
+            >::new(move |_sender, args| {
+                let _ = args.unwrap().SetHandled(true);
+                s.push_media_command(MediaCommand::Next);
+                Ok(())
+            }));
+            let s = st1.clone();
+            let _ = cm.PreviousReceived(&TypedEventHandler::<
+                MediaPlaybackCommandManager,
+                MediaPlaybackCommandManagerPreviousReceivedEventArgs,
+            >::new(move |_sender, args| {
+                let _ = args.unwrap().SetHandled(true);
+                s.push_media_command(MediaCommand::Previous);
+                Ok(())
+            }));
+            let s = st1.clone();
+            let _ = cm.PlayReceived(&TypedEventHandler::<
+                MediaPlaybackCommandManager,
+                MediaPlaybackCommandManagerPlayReceivedEventArgs,
+            >::new(move |_sender, args| {
+                let _ = args.unwrap().SetHandled(true);
+                s.push_media_command(MediaCommand::Play);
+                Ok(())
+            }));
+            let s = st1.clone();
+            let _ = cm.PauseReceived(&TypedEventHandler::<
+                MediaPlaybackCommandManager,
+                MediaPlaybackCommandManagerPauseReceivedEventArgs,
+            >::new(move |_sender, args| {
+                let _ = args.unwrap().SetHandled(true);
+                s.push_media_command(MediaCommand::Pause);
+                Ok(())
+            }));
+        }
+        let smtc = player.SystemMediaTransportControls().ok();
+        if let Some(s) = &smtc {
+            let _ = s.SetIsEnabled(true);
+            let _ = s.SetIsPlayEnabled(true);
+            let _ = s.SetIsPauseEnabled(true);
+            let _ = s.SetIsNextEnabled(true);
+            let _ = s.SetIsPreviousEnabled(true);
+            let _ = s.SetIsStopEnabled(true);
+            if let Ok(updater) = s.DisplayUpdater() {
+                let _ = updater.SetType(MediaPlaybackType::Music);
+                let _ = updater.SetAppMediaId(&HSTRING::from("Wavely"));
+            }
+            let st = status.clone();
+            let _ = s.ButtonPressed(&TypedEventHandler::<
+                SystemMediaTransportControls,
+                SystemMediaTransportControlsButtonPressedEventArgs,
+            >::new(move |_sender, args| {
+                if let Ok(btn) = args.unwrap().Button() {
+                    let cmd = match btn {
+                        SystemMediaTransportControlsButton::Play => MediaCommand::Play,
+                        SystemMediaTransportControlsButton::Pause => MediaCommand::Pause,
+                        SystemMediaTransportControlsButton::Next => MediaCommand::Next,
+                        SystemMediaTransportControlsButton::Previous => MediaCommand::Previous,
+                        SystemMediaTransportControlsButton::Stop => MediaCommand::Stop,
+                        _ => return Ok(()),
+                    };
+                    st.push_media_command(cmd);
+                }
+                Ok(())
+            }));
+        }
+        smtc
+    }
+
+    fn update_smtc_meta(ctx: &mut PlayerCtx, meta: &TrackMeta) {
+        let Some(s) = &ctx.smtc else { return };
+        let Ok(updater) = s.DisplayUpdater() else {
+            return;
+        };
+        let _ = updater.SetType(MediaPlaybackType::Music);
+        if let Ok(props) = updater.MusicProperties() {
+            let _ = props.SetTitle(&HSTRING::from(meta.title.as_str()));
+            let _ = props.SetArtist(&HSTRING::from(meta.artist.as_str()));
+            let _ = props.SetAlbumArtist(&HSTRING::from(meta.artist.as_str()));
+            let _ = props.SetAlbumTitle(&HSTRING::from(meta.album.as_str()));
+        }
+        if let Some(url) = meta.cover_url.as_deref().filter(|u| u.starts_with("http"))
+            && let Ok(uri) = Uri::CreateUri(&HSTRING::from(url))
+            && let Ok(thumb) = RandomAccessStreamReference::CreateFromUri(&uri)
+        {
+            let _ = updater.SetThumbnail(&thumb);
+        }
+        let _ = updater.Update();
+    }
+
+    enum Event {
+        Cmd(AudioCmd),
+        Tick,
+    }
+
+    pub fn run(rx: mpsc::Receiver<AudioCmd>, status: Arc<AudioStatus>) {
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let mut ctx: Option<PlayerCtx> = None;
+        let mut desired_playing = false;
+        loop {
+            let ev = if ctx.is_some() {
+                match rx.recv_timeout(std::time::Duration::from_millis(45)) {
+                    Ok(cmd) => Event::Cmd(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => Event::Tick,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(cmd) => Event::Cmd(cmd),
+                    Err(_) => break,
+                }
+            };
+            match ev {
+                Event::Cmd(AudioCmd::Dispose) => break,
+                Event::Cmd(cmd) => {
+                    // Lazily create the MediaPlayer on the audio thread.
+                    if ctx.is_none() {
+                        match MediaPlayer::new() {
+                            Ok(player) => {
+                                let _ = player.SetAutoPlay(false);
+                                let _ = player.SetAudioCategory(MediaPlayerAudioCategory::Media);
+                                let (opened, ended, failed) = setup_events(&player, &status);
+                                let smtc = setup_media_controls(&player, &status);
+                                ctx = Some(PlayerCtx {
+                                    player,
+                                    smtc,
+                                    last_smtc_status: 0,
+                                    opened_seen: 0,
+                                    ended_seen: 0,
+                                    failed_seen: 0,
+                                    opened,
+                                    ended,
+                                    failed,
+                                    awaiting_open: false,
+                                    load_generation: 0,
+                                    volume: 1.0,
+                                    muted: false,
+                                    seek_target: None,
+                                });
+                            }
+                            Err(e) => {
+                                if let Ok(mut slot) = status.error.lock() {
+                                    *slot =
+                                        Some(format!("Системный проигрыватель недоступен: {e}"));
+                                }
+                                status.set_state(EngineState::Error);
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(c) = ctx.as_mut() else { continue };
+                    match cmd {
+                        AudioCmd::Dispose => break,
+                        AudioCmd::Load {
+                            generation,
+                            track_id,
+                            url,
+                            meta,
+                        } => {
+                            let _ = c.player.Pause();
+                            c.load_generation = generation;
+                            c.awaiting_open = true;
+                            c.seek_target = None;
+                            c.opened_seen = c.opened.load(Ordering::Acquire);
+                            c.ended_seen = c.ended.load(Ordering::Acquire);
+                            c.failed_seen = c.failed.load(Ordering::Acquire);
+                            status.generation.store(generation, Ordering::Release);
+                            status.track_id.store(track_id as u64, Ordering::Release);
+                            status.position_ms.store(0, Ordering::Relaxed);
+                            status
+                                .duration_ms
+                                .store(meta.duration_ms.max(0), Ordering::Relaxed);
+                            if let Ok(mut e) = status.error.lock() {
+                                *e = None;
+                            }
+                            update_smtc_meta(c, &meta);
+                            let result = (|| -> windows::core::Result<()> {
+                                let uri = Uri::CreateUri(&HSTRING::from(url.as_str()))?;
+                                let source = MediaSource::CreateFromUri(&uri)?;
+                                let item = MediaPlaybackItem::Create(&source)?;
+                                c.player.SetSource(&item)?;
+                                c.player
+                                    .PlaybackSession()?
+                                    .SetPosition(TimeSpan { Duration: 0 })?;
+                                Ok(())
+                            })();
+                            match result {
+                                Ok(()) => {
+                                    status.set_state(EngineState::Loading);
+                                    if desired_playing {
+                                        let _ = c.player.Play();
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut slot) = status.error.lock() {
+                                        *slot = Some(format!("Не удалось открыть композицию: {e}"));
+                                    }
+                                    status.set_state(EngineState::Error);
+                                    c.awaiting_open = false;
+                                    status.failed_seq.fetch_add(1, Ordering::Release);
+                                }
+                            }
+                        }
+                        AudioCmd::Play => {
+                            desired_playing = true;
+                            let _ = c.player.Play();
+                        }
+                        AudioCmd::Pause => {
+                            desired_playing = false;
+                            let _ = c.player.Pause();
+                        }
+                        AudioCmd::Stop => {
+                            desired_playing = false;
+                            let _ = c.player.Pause();
+                            if let Ok(session) = c.player.PlaybackSession() {
+                                let _ = session.SetPosition(TimeSpan { Duration: 0 });
+                            }
+                            status.position_ms.store(0, Ordering::Relaxed);
+                            status.set_state(EngineState::Idle);
+                        }
+                        AudioCmd::Seek(sec) => {
+                            if let Ok(session) = c.player.PlaybackSession() {
+                                let target = (sec * 10_000_000.0) as i64;
+                                let _ = session.SetPosition(TimeSpan { Duration: target });
+                                status
+                                    .position_ms
+                                    .store((sec * 1000.0) as i64, Ordering::Relaxed);
+                                c.seek_target = Some(sec);
+                                status.set_state(EngineState::Seeking);
+                            }
+                        }
+                        AudioCmd::SetVolume(v) => {
+                            c.volume = v;
+                            let _ = c.player.SetVolume(v as f64);
+                        }
+                        AudioCmd::SetMuted(m) => {
+                            c.muted = m;
+                            let _ = c.player.SetIsMuted(m);
+                        }
+                    }
+                }
+                Event::Tick => {
+                    let Some(c) = ctx.as_mut() else { continue };
+                    let opened_now = c.opened.load(Ordering::Acquire);
+                    let ended_now = c.ended.load(Ordering::Acquire);
+                    let failed_now = c.failed.load(Ordering::Acquire);
+                    let opened_new = opened_now > c.opened_seen;
+                    let ended_new = ended_now > c.ended_seen;
+                    let failed_new = failed_now > c.failed_seen;
+                    c.opened_seen = opened_now;
+                    c.ended_seen = ended_now;
+                    c.failed_seen = failed_now;
+
+                    if c.awaiting_open {
+                        if failed_new || status.state() == EngineState::Error {
+                            c.awaiting_open = false;
+                            if status.state() != EngineState::Error {
+                                if let Ok(mut slot) = status.error.lock() {
+                                    *slot = Some("Не удалось воспроизвести композицию".into());
+                                }
+                                status.set_state(EngineState::Error);
+                            }
+                            status.failed_seq.fetch_add(1, Ordering::Release);
+                            continue;
+                        }
+                        if opened_new {
+                            c.awaiting_open = false;
+                            status.opened_seq.fetch_add(1, Ordering::Release);
+                            if let Ok(session) = c.player.PlaybackSession() {
+                                let d = session.NaturalDuration().map(now_ms).unwrap_or(0);
+                                if d > 0 {
+                                    status.duration_ms.store(d, Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+
+                    if ended_new && !c.awaiting_open {
+                        status.position_ms.store(0, Ordering::Relaxed);
+                        status.set_state(EngineState::Ended);
+                        status.ended_seq.fetch_add(1, Ordering::Release);
+                        continue;
+                    }
+                    if failed_new && !c.awaiting_open {
+                        status.set_state(EngineState::Error);
+                        status.failed_seq.fetch_add(1, Ordering::Release);
+                        continue;
+                    }
+
+                    if let Ok(session) = c.player.PlaybackSession() {
+                        let pos = session.Position().map(now_ms).unwrap_or(0);
+                        let dur = session.NaturalDuration().map(now_ms).unwrap_or(0);
+                        status.position_ms.store(pos, Ordering::Relaxed);
+                        if dur > 0 {
+                            status.duration_ms.store(dur, Ordering::Relaxed);
+                        }
+                        let ps = session.PlaybackState().unwrap_or(MediaPlaybackState::None);
+                        let next = match ps {
+                            MediaPlaybackState::Playing => {
+                                c.seek_target = None;
+                                EngineState::Playing
+                            }
+                            MediaPlaybackState::Paused => {
+                                c.seek_target = None;
+                                EngineState::Paused
+                            }
+                            MediaPlaybackState::Buffering => EngineState::Buffering,
+                            MediaPlaybackState::Opening => EngineState::Loading,
+                            MediaPlaybackState::None => {
+                                if desired_playing {
+                                    EngineState::Buffering
+                                } else if status.state() == EngineState::Ended {
+                                    EngineState::Ended
+                                } else {
+                                    EngineState::Paused
+                                }
+                            }
+                            _ => status.state(),
+                        };
+                        if next != status.state() {
+                            status.set_state(next);
+                            if let Some(s) = &c.smtc {
+                                let sm = match next {
+                                    EngineState::Playing => MediaPlaybackStatus::Playing,
+                                    EngineState::Paused
+                                    | EngineState::Ended
+                                    | EngineState::Idle => MediaPlaybackStatus::Paused,
+                                    EngineState::Error => MediaPlaybackStatus::Stopped,
+                                    _ => MediaPlaybackStatus::Changing,
+                                };
+                                let _ = s.SetPlaybackStatus(sm);
+                                c.last_smtc_status = sm.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(c) = ctx.take() {
+            let _ = c.player.Pause();
+            if let Some(s) = c.smtc {
+                let _ = s.SetIsEnabled(false);
+                let _ = s.SetPlaybackStatus(MediaPlaybackStatus::Closed);
+            }
+        }
+        let _ = unsafe { RoUninitialize() };
+    }
+}
+
+#[cfg(windows)]
+fn engine_thread(rx: mpsc::Receiver<AudioCmd>, status: Arc<AudioStatus>) {
+    platform::run(rx, status);
+}
+
+#[cfg(not(windows))]
+fn engine_thread(_rx: mpsc::Receiver<AudioCmd>, status: Arc<AudioStatus>) {
+    status.set_state(EngineState::Error);
+    if let Ok(mut e) = status.error.lock() {
+        *e = Some("Нативное воспроизведение доступно только в Windows".into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn probe_native_engine_with_public_stream() {
+        let engine = NativeAudioEngine::start();
+        let meta = TrackMeta {
+            title: "Probe".into(),
+            artist: "Test".into(),
+            album: "Probe album".into(),
+            cover_url: None,
+            duration_ms: 0,
+        };
+        engine.load(
+            1,
+            42,
+            "https://samplelib.com/lib/preview/mp3/sample-6s.mp3".into(),
+            meta,
+        );
+        engine.play();
+        engine.set_volume(0.25);
+        let mut saw_playing = false;
+        let mut max_pos = 0.0f64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        while std::time::Instant::now() < deadline {
+            let st = engine.status.state();
+            let pos = engine.status.position();
+            if pos > max_pos {
+                max_pos = pos;
+            }
+            if st == EngineState::Playing {
+                saw_playing = true;
+            }
+            if saw_playing && pos > 1.2 {
+                break;
+            }
+            if st == EngineState::Error {
+                panic!("engine error: {:?}", engine.status.error());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        assert!(
+            saw_playing,
+            "engine never reached Playing (state {:?}, err {:?})",
+            engine.status.state(),
+            engine.status.error()
+        );
+        assert!(max_pos > 0.8, "position did not advance: {max_pos}");
+        engine.seek(4.0);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let p = engine.status.position();
+        assert!(p >= 3.4, "seek landed at {p}");
+        engine.pause();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let p_paused = engine.status.position();
+        assert_eq!(engine.status.state(), EngineState::Paused);
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let p_paused2 = engine.status.position();
+        assert!(
+            (p_paused2 - p_paused).abs() < 0.5,
+            "position moved while paused: {p_paused} -> {p_paused2}"
+        );
+        engine.dispose();
+        println!(
+            "native engine ok: playing={saw_playing} max_pos={max_pos:.2} seek={p:.2} paused_at={p_paused2:.2}"
+        );
+    }
+}

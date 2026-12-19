@@ -1,0 +1,1826 @@
+//! Application backend: async runtime, account session, VK sync and native playback bridge.
+
+use crate::accounts::{
+    AccountSecret, AccountStore, account_data_dir, data_dir, now_ts, read_secret, store_secret,
+};
+use crate::audio::{EngineState, MediaCommand, NativeAudioEngine, TrackMeta};
+use crate::model::{Catalog, TrackSource};
+use crate::playback::PlaybackState;
+use crate::vk::{
+    AuthApi, VkAudio, VkClient, VkError, VkFeed, VkLyrics, VkMusic, VkPlaylist, VkProfile,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+
+pub struct Session {
+    pub account_id: i64,
+    pub profile: Option<VkProfile>,
+    pub music: VkMusic,
+    pub client: VkClient,
+}
+
+#[derive(Debug)]
+pub enum BackendEvent {
+    MixSettings {
+        generation: u64,
+        result: Result<serde_json::Value, String>,
+    },
+    Section {
+        generation: u64,
+        id: String,
+        append: bool,
+        result: Result<VkFeed, String>,
+    },
+    Profile {
+        account_id: i64,
+        generation: u64,
+        result: Result<VkProfile, String>,
+    },
+    SessionExpired {
+        account_id: i64,
+        generation: u64,
+        message: String,
+    },
+    TracksPage {
+        account_id: i64,
+        generation: u64,
+        offset: usize,
+        total: usize,
+        audios: Vec<VkAudio>,
+        error: Option<String>,
+    },
+    Playlists {
+        account_id: i64,
+        generation: u64,
+        playlists: Vec<VkPlaylist>,
+        error: Option<String>,
+    },
+    Playlist {
+        account_id: i64,
+        generation: u64,
+        index: usize,
+        playlist: Option<VkPlaylist>,
+        audios: Vec<VkAudio>,
+        total: usize,
+        error: Option<String>,
+    },
+    Search {
+        account_id: i64,
+        generation: u64,
+        seq: u64,
+        query: String,
+        result: Result<VkFeed, String>,
+    },
+    Lyrics {
+        account_id: i64,
+        generation: u64,
+        track_id: usize,
+        lyrics: Option<VkLyrics>,
+    },
+    Home {
+        account_id: i64,
+        generation: u64,
+        feed: VkFeed,
+        error: Option<String>,
+    },
+    MixLoaded {
+        account_id: i64,
+        generation: u64,
+        request_id: u64,
+        append: bool,
+        source: String,
+        audios: Vec<VkAudio>,
+        error: Option<String>,
+    },
+    ActionDone {
+        account_id: i64,
+        generation: u64,
+        ok: bool,
+        message: String,
+    },
+    PlaylistSynced {
+        account_id: i64,
+        generation: u64,
+    },
+    LibraryChanged {
+        account_id: i64,
+        generation: u64,
+        id: usize,
+        result: Result<Option<VkAudio>, String>,
+    },
+    DownloadDone {
+        account_id: i64,
+        generation: u64,
+        track_id: usize,
+        result: Result<String, String>,
+    },
+    ArtistData {
+        account_id: i64,
+        generation: u64,
+        artist_index: usize,
+        feed: VkFeed,
+        error: Option<String>,
+    },
+    AlbumTracks {
+        account_id: i64,
+        generation: u64,
+        album_index: usize,
+        audios: Vec<VkAudio>,
+        error: Option<String>,
+    },
+    StreamResolved {
+        generation: u64,
+        track_id: usize,
+        result: Result<ResolvedStream, String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub stream_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaybackTick {
+    None,
+    Ended,
+    Failed(String),
+}
+
+pub struct Backend {
+    pub rt: tokio::runtime::Runtime,
+    tx: Sender<BackendEvent>,
+    pub rx: Receiver<BackendEvent>,
+    pub store: AccountStore,
+    pub auth: AuthApi,
+    pub engine: NativeAudioEngine,
+    pub session: Option<Arc<Session>>,
+    generation: Arc<AtomicU64>,
+    pub gen_id: u64,
+    pub demo: bool,
+    // playback bridge
+    pub desired_playing: bool,
+    load_gen: u64,
+    loaded_track: Option<usize>,
+    pending: Option<(u64, usize, TrackMeta)>,
+    seen_ended: u64,
+    seen_failed: u64,
+    seen_opened: u64,
+    last_volume: f32,
+    last_muted: bool,
+    track_error: Option<String>,
+    pub search_seq: u64,
+    pub synced_tracks: usize,
+    pub tracks_total: usize,
+    pub home_loaded: bool,
+    pending_seek: Option<f64>,
+    resume_pos: f64,
+}
+
+impl Backend {
+    pub fn new(demo: bool) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .thread_name("wavely-net")
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = AccountStore::load();
+        let auth = AuthApi::new(store.device_id.clone());
+        let engine = NativeAudioEngine::start();
+        Self {
+            rt,
+            tx,
+            rx,
+            store,
+            auth,
+            engine,
+            session: None,
+            generation: Arc::new(AtomicU64::new(1)),
+            gen_id: 0,
+            demo,
+            desired_playing: false,
+            load_gen: 0,
+            loaded_track: None,
+            pending: None,
+            seen_ended: 0,
+            seen_failed: 0,
+            seen_opened: 0,
+            last_volume: -1.0,
+            last_muted: false,
+            track_error: None,
+            search_seq: 0,
+            synced_tracks: 0,
+            tracks_total: 0,
+            home_loaded: false,
+            pending_seek: None,
+            resume_pos: 0.0,
+        }
+    }
+
+    /// Remembers a playback position to resume after the next source is opened.
+    pub fn set_resume(&mut self, pos: f64) {
+        self.resume_pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+    }
+
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.rt.handle().clone()
+    }
+
+    pub fn send(&self, ev: BackendEvent) {
+        let _ = self.tx.send(ev);
+    }
+
+    fn generation_token(&self) -> (u64, Arc<AtomicU64>) {
+        (self.gen_id, self.generation.clone())
+    }
+
+    /// Activates an account by id. Fails when no protected session is present.
+    pub fn activate(&mut self, account_id: i64) -> Result<(), String> {
+        let Some(secret) = read_secret(account_id).filter(|s| !s.access_token.is_empty()) else {
+            return Err("Сессия не найдена. Войдите в аккаунт повторно".into());
+        };
+        let Some(info) = self.store.get(account_id).cloned() else {
+            return Err("Аккаунт не найден".into());
+        };
+        self.store.set_active(account_id);
+        self.store.touch(account_id);
+        let _ = self.store.save();
+        let client = VkClient::new(secret.access_token, self.store.device_id.clone())
+            .with_session(account_id, secret.exchange_token);
+        let music = VkMusic::new(client.clone(), account_id);
+        let profile = VkProfile {
+            id: account_id,
+            first_name: info.first_name.clone(),
+            last_name: info.last_name.clone(),
+            screen_name: info.screen_name.clone(),
+            photo: info.photo.clone(),
+        };
+        self.gen_id += 1;
+        let g = self.gen_id;
+        self.generation.store(g.max(1), Ordering::Release);
+        let active = Arc::new(Session {
+            account_id,
+            profile: Some(profile),
+            music,
+            client,
+        });
+        // A temporary outage at startup or after rotation must not leave the
+        // session without a renewal key until the next restart. No VK request
+        // is made while the key exists. Do not retain logged-out accounts.
+        let weak = Arc::downgrade(&active);
+        self.session = Some(active);
+        self.rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                let Some(session) = weak.upgrade() else { break };
+                session.client.prepare_session().await;
+            }
+        });
+        self.stop_playback();
+        self.search_seq = 0;
+        self.synced_tracks = 0;
+        self.tracks_total = 0;
+        self.home_loaded = false;
+        Ok(())
+    }
+
+    pub fn deactivate(&mut self) {
+        self.gen_id += 1;
+        self.generation.store(self.gen_id, Ordering::Release);
+        self.session = None;
+        self.stop_playback();
+    }
+
+    pub fn stop_playback(&mut self) {
+        self.desired_playing = false;
+        self.pending = None;
+        self.loaded_track = None;
+        self.load_gen += 1;
+        self.track_error = None;
+        self.engine.stop();
+    }
+
+    pub fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.rt.spawn(fut);
+    }
+
+    // ------------------------------------------------------------------
+    // Account data loading
+    // ------------------------------------------------------------------
+
+    /// Starts background synchronization after an account becomes active.
+    pub fn start_sync(&self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        let profile = session.profile.clone();
+        // Profile refresh
+        let auth = self.auth.clone();
+        let tok = token.clone();
+        let tx2 = tx.clone();
+        self.rt.spawn(async move {
+            session.client.prepare_session().await;
+            let result = auth.profile_with(&session.client, Some(account_id)).await;
+            if tok.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            match result {
+                Ok(profile) => {
+                    let _ = tx2.send(BackendEvent::Profile {
+                        account_id,
+                        generation: gen_id,
+                        result: Ok(profile),
+                    });
+                }
+                Err(e) => {
+                    let expired = e.is_expired();
+                    let message = e.user_message();
+                    let _ = tx2.send(BackendEvent::Profile {
+                        account_id,
+                        generation: gen_id,
+                        result: Err(message.clone()),
+                    });
+                    if expired {
+                        let _ = tx2.send(BackendEvent::SessionExpired {
+                            account_id,
+                            generation: gen_id,
+                            message,
+                        });
+                    }
+                }
+            }
+        });
+        // First page of tracks
+        self.load_tracks_page(0, 80);
+        // Playlists
+        self.load_playlists();
+        // Home catalog
+        self.load_home();
+        let _ = profile;
+    }
+
+    pub fn load_tracks_page(&self, offset: usize, count: usize) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session.music.my_tracks(account_id, offset, count).await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            match result {
+                Ok((audios, total)) => {
+                    let _ = tx.send(BackendEvent::TracksPage {
+                        account_id,
+                        generation: gen_id,
+                        offset,
+                        total,
+                        audios,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    if e.is_expired() {
+                        let _ = tx.send(BackendEvent::SessionExpired {
+                            account_id,
+                            generation: gen_id,
+                            message: e.user_message(),
+                        });
+                    }
+                    let _ = tx.send(BackendEvent::TracksPage {
+                        account_id,
+                        generation: gen_id,
+                        offset,
+                        total: 0,
+                        audios: Vec::new(),
+                        error: Some(e.user_message()),
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn load_playlists(&self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session.music.playlists(account_id).await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            match result {
+                Ok(playlists) => {
+                    let _ = tx.send(BackendEvent::Playlists {
+                        account_id,
+                        generation: gen_id,
+                        playlists,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    if e.is_expired() {
+                        let _ = tx.send(BackendEvent::SessionExpired {
+                            account_id,
+                            generation: gen_id,
+                            message: e.user_message(),
+                        });
+                    }
+                    let _ = tx.send(BackendEvent::Playlists {
+                        account_id,
+                        generation: gen_id,
+                        playlists: Vec::new(),
+                        error: Some(e.user_message()),
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn load_playlist(
+        &self,
+        index: usize,
+        owner_id: i64,
+        playlist_id: i64,
+        access_key: String,
+        offset: usize,
+        count: usize,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session
+                .music
+                .playlist(owner_id, playlist_id, &access_key, offset, count)
+                .await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            match result {
+                Ok((playlist, audios, total)) => {
+                    let _ = tx.send(BackendEvent::Playlist {
+                        account_id,
+                        generation: gen_id,
+                        index,
+                        playlist: Some(playlist),
+                        audios,
+                        total,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::Playlist {
+                        account_id,
+                        generation: gen_id,
+                        index,
+                        playlist: None,
+                        audios: Vec::new(),
+                        total: 0,
+                        error: Some(e.user_message()),
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn mix_settings(&self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (generation, token) = self.generation_token();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = session
+                .music
+                .mix_settings("common")
+                .await
+                .map_err(|e| e.user_message());
+            if token.load(Ordering::Acquire) == generation {
+                let _ = tx.send(BackendEvent::MixSettings { generation, result });
+            }
+        });
+    }
+    pub fn section(&self, id: String, cursor: Option<String>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (generation, token) = self.generation_token();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = session
+                .music
+                .browse_section(&id, cursor.as_deref())
+                .await
+                .map_err(|e| e.user_message());
+            if token.load(Ordering::Acquire) == generation {
+                let _ = tx.send(BackendEvent::Section {
+                    generation,
+                    id,
+                    append: cursor.is_some(),
+                    result,
+                });
+            }
+        });
+    }
+    pub fn load_home(&self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = async {
+                let cat_feed = session.music.audio_catalog(None, None).await?;
+                let section_id = cat_feed
+                    .default_section
+                    .clone()
+                    .or_else(|| cat_feed.sections.first().map(|s| s.id.clone()));
+                match section_id {
+                    Some(id) => match session.music.section(&id, None).await {
+                        Ok(mut feed) => {
+                            feed.merge_from(cat_feed);
+                            Ok(feed)
+                        }
+                        Err(_) if !cat_feed.blocks.is_empty() => Ok(cat_feed),
+                        Err(e) => Err(e),
+                    },
+                    None if !cat_feed.blocks.is_empty() || !cat_feed.audios.is_empty() => {
+                        Ok(cat_feed)
+                    }
+                    None => Err(VkError::Parse("VK не вернул разделы каталога".into())),
+                }
+            }
+            .await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            match result {
+                Ok(feed) => {
+                    let _ = tx.send(BackendEvent::Home {
+                        account_id,
+                        generation: gen_id,
+                        feed,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    if e.is_expired() {
+                        let _ = tx.send(BackendEvent::SessionExpired {
+                            account_id,
+                            generation: gen_id,
+                            message: e.user_message(),
+                        });
+                    }
+                    let _ = tx.send(BackendEvent::Home {
+                        account_id,
+                        generation: gen_id,
+                        feed: VkFeed::default(),
+                        error: Some(e.user_message()),
+                    });
+                }
+            }
+        });
+    }
+
+    /// Starts a debounced global search. Stale responses are filtered by sequence and generation.
+    pub fn search(&mut self, query: String) -> u64 {
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        let Some(session) = self.session.clone() else {
+            return seq;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let mut result = session.music.search(&query, None).await;
+            if let Ok(feed) = &mut result {
+                if let Some(id) = feed.default_section.clone()
+                    && let Ok(all) = session.music.section(&id, None).await
+                {
+                    feed.merge_from(all);
+                }
+                let links = feed.sections.clone();
+                for tab in links
+                    .iter()
+                    .filter(|s| {
+                        let v = format!("{} {}", s.title, s.url).to_lowercase();
+                        v.contains("артист") || v.contains("исполнит") || v.contains("artist")
+                    })
+                    .take(1)
+                {
+                    if let Ok(extra) = session.music.section(&tab.id, None).await {
+                        feed.merge_from(extra)
+                    }
+                }
+            }
+            // If the catalog search returned nothing usable, try the classic audio search.
+            if let Ok(feed) = &result {
+                let empty =
+                    feed.audios.is_empty() && feed.artists.is_empty() && feed.playlists.is_empty();
+                if empty {
+                    match session.music.audio_search(&query, 0, 40).await {
+                        Ok(audios) if !audios.is_empty() => {
+                            result = Ok(VkFeed {
+                                audios,
+                                ..Default::default()
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let _ = tx.send(BackendEvent::Search {
+                account_id,
+                generation: gen_id,
+                seq,
+                query,
+                result: result.map_err(|e| e.user_message()),
+            });
+        });
+        seq
+    }
+
+    pub fn load_lyrics(&self, track_id: usize, key: String) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let lyrics = session.music.lyrics(&key).await.ok().flatten();
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let _ = tx.send(BackendEvent::Lyrics {
+                account_id,
+                generation: gen_id,
+                track_id,
+                lyrics,
+            });
+        });
+    }
+
+    /// Loads the real VK artist page (`catalog.getAudioArtist`).
+    pub fn load_artist_data(&self, artist_index: usize, artist_id: String, name: String) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session.music.artist_page(&artist_id, &name).await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let _ = tx.send(match result {
+                Ok(feed) => BackendEvent::ArtistData {
+                    account_id,
+                    generation: gen_id,
+                    artist_index,
+                    feed,
+                    error: None,
+                },
+                Err(e) => BackendEvent::ArtistData {
+                    account_id,
+                    generation: gen_id,
+                    artist_index,
+                    feed: VkFeed::default(),
+                    error: Some(e.user_message()),
+                },
+            });
+        });
+    }
+
+    /// Loads the tracks of a VK album (`audio.get` with `album_id`).
+    pub fn load_album_tracks(
+        &self,
+        album_index: usize,
+        owner_id: i64,
+        album_id: i64,
+        access_key: Option<String>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session
+                .music
+                .album_tracks(owner_id, album_id, access_key.as_deref(), 0, 500)
+                .await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let _ = tx.send(match result {
+                Ok(audios) => BackendEvent::AlbumTracks {
+                    account_id,
+                    generation: gen_id,
+                    album_index,
+                    audios,
+                    error: None,
+                },
+                Err(e) => BackendEvent::AlbumTracks {
+                    account_id,
+                    generation: gen_id,
+                    album_index,
+                    audios: Vec::new(),
+                    error: Some(e.user_message()),
+                },
+            });
+        });
+    }
+
+    /// Loads a real VK mix (`audio.getStreamMixAudios`) or VK recommendations for a track.
+    pub fn load_mix(
+        &self,
+        request_id: u64,
+        source: String,
+        target_key: Option<String>,
+        mix_id: Option<String>,
+        append: bool,
+        known: std::collections::BTreeSet<String>,
+        options: Option<String>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let mut attempts = 0;
+            let result = loop {
+                if token.load(Ordering::Acquire) != gen_id {
+                    return;
+                }
+                let res = session
+                    .music
+                    .stream_mix_audios(
+                        mix_id.as_deref().unwrap_or("common"),
+                        options.as_deref(),
+                        target_key.as_deref(),
+                    )
+                    .await;
+                match res {
+                    Ok(mut rows) => {
+                        rows.retain(|a| !known.contains(&a.key()));
+                        if !rows.is_empty() || attempts >= 3 {
+                            break Ok(rows);
+                        }
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(450 * attempts)).await;
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            match result {
+                Ok(audios) if !audios.is_empty() => {
+                    let _ = tx.send(BackendEvent::MixLoaded {
+                        account_id,
+                        generation: gen_id,
+                        request_id,
+                        append,
+                        source,
+                        audios,
+                        error: None,
+                    });
+                }
+                Ok(_) => {
+                    let _ = tx.send(BackendEvent::MixLoaded {
+                        account_id,
+                        generation: gen_id,
+                        request_id,
+                        append,
+                        source,
+                        audios: Vec::new(),
+                        error: Some("Микс пока пуст. Попробуйте позже".into()),
+                    });
+                }
+                Err(e) if e.is_expired() => {
+                    let _ = tx.send(BackendEvent::SessionExpired {
+                        account_id,
+                        generation: gen_id,
+                        message: e.user_message(),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::MixLoaded {
+                        account_id,
+                        generation: gen_id,
+                        request_id,
+                        append,
+                        source,
+                        audios: Vec::new(),
+                        error: Some(e.user_message()),
+                    });
+                }
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Library / playlist mutations
+    // ------------------------------------------------------------------
+
+    fn action_result(&self, result: Result<(), VkError>, ok_message: &str) -> BackendEvent {
+        let account_id = self.session.as_ref().map(|s| s.account_id).unwrap_or(0);
+        match result {
+            Ok(()) => BackendEvent::ActionDone {
+                account_id,
+                generation: self.gen_id,
+                ok: true,
+                message: ok_message.to_string(),
+            },
+            Err(e) => {
+                if e.is_expired() {
+                    BackendEvent::SessionExpired {
+                        account_id,
+                        generation: self.gen_id,
+                        message: e.user_message(),
+                    }
+                } else {
+                    BackendEvent::ActionDone {
+                        account_id,
+                        generation: self.gen_id,
+                        ok: false,
+                        message: e.user_message(),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn library_change(&self, id: usize, audio: VkAudio, add: bool) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (generation, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let api = &session.music;
+            let result =
+                if add {
+                    match api.add_audio(&audio).await {
+                        Ok(new_id) => {
+                            // The saved copy usually has a different owner AND audio id.
+
+                            let fresh = api.my_tracks(account_id, 0, 50).await.ok().and_then(
+                                |(rows, _)| {
+                                    rows.into_iter().find(|row| {
+                                        row.owner_id == account_id && Some(row.id) == new_id
+                                    })
+                                },
+                            );
+                            Ok(fresh)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    api.delete_audio(audio.owner_id, audio.id)
+                        .await
+                        .map(|_| None)
+                };
+            if token.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(e) = &result
+                && e.is_expired()
+            {
+                let _ = tx.send(BackendEvent::SessionExpired {
+                    account_id,
+                    generation,
+                    message: e.user_message(),
+                });
+            }
+            let _ = tx.send(BackendEvent::LibraryChanged {
+                account_id,
+                generation,
+                id,
+                result: result.map_err(|e| e.user_message()),
+            });
+        });
+    }
+
+    pub fn reaction(&self, audio: VkAudio, dislike: bool, on: bool) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result: Result<(), VkError> = if dislike {
+                if on {
+                    session.music.add_dislike(&audio).await.map(|_| ())
+                } else {
+                    session.music.remove_dislike(&audio).await.map(|_| ())
+                }
+            } else if on {
+                session.music.add_like(&audio).await
+            } else {
+                session.music.remove_like(&audio).await
+            };
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let ev = match result {
+                Ok(()) => BackendEvent::ActionDone {
+                    account_id,
+                    generation: gen_id,
+                    ok: true,
+                    message: if dislike {
+                        if on {
+                            "Больше не будем рекомендовать этот трек".into()
+                        } else {
+                            "Трек возвращён в рекомендации".into()
+                        }
+                    } else if on {
+                        "Добавлено в избранное VK".into()
+                    } else {
+                        "Убрано из избранного VK".into()
+                    },
+                },
+                Err(e) if e.is_expired() => BackendEvent::SessionExpired {
+                    account_id,
+                    generation: gen_id,
+                    message: e.user_message(),
+                },
+                Err(e) => BackendEvent::ActionDone {
+                    account_id,
+                    generation: gen_id,
+                    ok: false,
+                    message: e.user_message(),
+                },
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    pub fn create_playlist(&self, title: String, description: String, audio_ids: Vec<String>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session
+                .music
+                .create_playlist(account_id, &title, &description, &audio_ids)
+                .await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let ev = match result {
+                Ok(_) => BackendEvent::PlaylistSynced {
+                    account_id,
+                    generation: gen_id,
+                },
+                Err(e) => BackendEvent::ActionDone {
+                    account_id,
+                    generation: gen_id,
+                    ok: false,
+                    message: e.user_message(),
+                },
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    pub fn edit_playlist(
+        &self,
+        playlist_id: i64,
+        owner_id: i64,
+        title: String,
+        description: String,
+        audio_ids: Vec<String>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session
+                .music
+                .edit_playlist(owner_id, playlist_id, &title, &description, &audio_ids)
+                .await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let ev = match result {
+                Ok(()) => BackendEvent::PlaylistSynced {
+                    account_id,
+                    generation: gen_id,
+                },
+                Err(e) => BackendEvent::ActionDone {
+                    account_id,
+                    generation: gen_id,
+                    ok: false,
+                    message: e.user_message(),
+                },
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    pub fn delete_playlist(&self, owner_id: i64, playlist_id: i64) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session.music.delete_playlist(owner_id, playlist_id).await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let ev = match result {
+                Ok(()) => BackendEvent::PlaylistSynced {
+                    account_id,
+                    generation: gen_id,
+                },
+                Err(e) => BackendEvent::ActionDone {
+                    account_id,
+                    generation: gen_id,
+                    ok: false,
+                    message: e.user_message(),
+                },
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    pub fn follow_playlist(&self, owner_id: i64, playlist_id: i64, access_key: String) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = session
+                .music
+                .follow_playlist(owner_id, playlist_id, &access_key)
+                .await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let ev = match result {
+                Ok(()) => BackendEvent::PlaylistSynced {
+                    account_id,
+                    generation: gen_id,
+                },
+                Err(e) => BackendEvent::ActionDone {
+                    account_id,
+                    generation: gen_id,
+                    ok: false,
+                    message: e.user_message(),
+                },
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Offline audio cache (real file download without FFmpeg)
+    // ------------------------------------------------------------------
+
+    /// Downloads the direct audio stream into the local offline cache.
+    pub fn offline_download(&self, track_id: usize, audio: VkAudio) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (gen_id, token) = self.generation_token();
+        let tx = self.tx.clone();
+        let account_id = session.account_id;
+        self.rt.spawn(async move {
+            let result = async {
+                let mut stream = audio.best_stream();
+                if stream.is_none() {
+                    match session.music.audio_by_id(&[audio.key()]).await {
+                        Ok(list) => stream = list.into_iter().next().and_then(|a| a.best_stream()),
+                        Err(e) => return Err(e.user_message()),
+                    }
+                }
+                let (kind, url) = stream.ok_or_else(|| "Эта композиция недоступна".to_string())?;
+                let ext = match kind.as_str() {
+                    "flac" => "flac",
+                    "aac" => "m4a",
+                    _ => "mp3",
+                };
+                let dir = data_dir().join("cache").join("audio");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let path = dir.join(format!("{}_{}.{}", audio.owner_id, audio.id, ext));
+                let resp = session
+                    .client
+                    .http()
+                    .get(&url)
+                    .header(reqwest::header::USER_AGENT, crate::vk::USER_AGENT)
+                    .send()
+                    .await
+                    .map_err(|_| "Нет подключения к интернету".to_string())?;
+                if !resp.status().is_success() {
+                    return Err("Не удалось загрузить композицию".to_string());
+                }
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|_| "Не удалось загрузить композицию".to_string())?;
+                if bytes.is_empty() || bytes.len() > 300 * 1024 * 1024 {
+                    return Err("Не удалось загрузить композицию".to_string());
+                }
+                let tmp = path.with_extension(format!("{ext}.tmp"));
+                std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+                Ok(path.to_string_lossy().to_string())
+            }
+            .await;
+            if token.load(Ordering::Acquire) != gen_id {
+                return;
+            }
+            let _ = tx.send(BackendEvent::DownloadDone {
+                account_id,
+                generation: gen_id,
+                track_id,
+                result,
+            });
+        });
+    }
+
+    /// Finds a previously cached offline audio file for a track.
+    pub fn cached_audio_file(owner_id: i64, audio_id: i64) -> Option<std::path::PathBuf> {
+        let dir = data_dir().join("cache").join("audio");
+        let prefix = format!("{owner_id}_{audio_id}.");
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) && !name.ends_with(".tmp") {
+                let path = entry.path();
+                if path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn remove_cached_audio(owner_id: i64, audio_id: i64) {
+        let dir = data_dir().join("cache").join("audio");
+        let prefix = format!("{owner_id}_{audio_id}.");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(&prefix) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Native playback bridge
+    // ------------------------------------------------------------------
+
+    fn spawn_resolve(
+        &mut self,
+        gen_id: u64,
+        track_id: usize,
+        source: &TrackSource,
+        meta: TrackMeta,
+    ) {
+        let Some(session) = self.session.clone() else {
+            self.track_error = Some("Требуется вход в аккаунт VK".into());
+            self.engine.fail("Требуется вход в аккаунт VK");
+            return;
+        };
+        let key = source.key.clone();
+        let url = source.url.clone();
+        let owner_id = source.owner_id;
+        let audio_id = source.audio_id;
+        let tx = self.tx.clone();
+        let token = self.generation.clone();
+        let account_gen = self.generation.load(Ordering::Acquire);
+        if token.load(Ordering::Acquire) != account_gen {
+            return;
+        }
+        self.pending = Some((gen_id, track_id, meta));
+        self.rt.spawn(async move {
+            // Offline-cached files play without any network access.
+            if let Some(path) = Backend::cached_audio_file(owner_id, audio_id) {
+                let url = url::Url::from_file_path(&path)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                let _ = tx.send(BackendEvent::StreamResolved {
+                    generation: gen_id,
+                    track_id,
+                    result: Ok(ResolvedStream {
+                        url,
+                        stream_type: "local".into(),
+                    }),
+                });
+                return;
+            }
+            let mut resolved: Option<ResolvedStream> = None;
+            let mut err_msg: Option<String> = None;
+            if !key.is_empty() && owner_id != 0 {
+                match session.music.audio_by_id(&[key.clone()]).await {
+                    Ok(list) => {
+                        if let Some(a) = list.into_iter().find(|a| a.key() == key).or_else(|| None)
+                        {
+                            if let Some((t, u)) = a.best_stream() {
+                                resolved = Some(ResolvedStream {
+                                    url: u,
+                                    stream_type: t,
+                                });
+                            } else {
+                                err_msg = Some("Эта композиция недоступна".into());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e.is_expired() {
+                            if token.load(Ordering::Acquire) == account_gen {
+                                let _ = tx.send(BackendEvent::SessionExpired {
+                                    account_id: session.account_id,
+                                    generation: account_gen,
+                                    message: e.user_message(),
+                                });
+                            }
+                            err_msg = Some(e.user_message());
+                        } else if url.is_none() {
+                            err_msg = Some(e.user_message());
+                        }
+                    }
+                }
+            }
+            if resolved.is_none() && err_msg.is_none() {
+                if let Some(u) = url.clone() {
+                    resolved = Some(ResolvedStream {
+                        url: u,
+                        stream_type: "mp3".into(),
+                    });
+                } else {
+                    err_msg = Some("Эта композиция недоступна".into());
+                }
+            }
+            if token.load(Ordering::Acquire) != account_gen {
+                return;
+            }
+            let _ = tx.send(BackendEvent::StreamResolved {
+                generation: gen_id,
+                track_id,
+                result: resolved.ok_or_else(|| {
+                    err_msg.unwrap_or_else(|| "Не удалось загрузить композицию".into())
+                }),
+            });
+        });
+    }
+
+    /// Loads (or reloads) the current track of the queue using a stable VK source.
+    pub fn load_current(&mut self, id: usize, cat: &Catalog) {
+        let Some(track) = cat.tracks.get(id) else {
+            self.track_error = Some("Трек не найден".into());
+            return;
+        };
+        let Some(source) = track.source.clone() else {
+            self.track_error = Some("Этот трек недоступен для воспроизведения".into());
+            return;
+        };
+        self.load_gen += 1;
+        let gen_id = self.load_gen;
+        self.loaded_track = Some(id);
+        self.desired_playing = true;
+        self.pending = None;
+        self.track_error = None;
+        self.engine.pause();
+        self.engine
+            .mark_resolving(gen_id, id, (track.length as i64) * 1000);
+        let meta = TrackMeta {
+            title: track.title.clone(),
+            artist: cat.artist(id).to_string(),
+            album: cat
+                .albums
+                .get(track.album)
+                .map(|a| a.name.clone())
+                .unwrap_or_default(),
+            cover_url: source.cover_url.clone(),
+            duration_ms: (track.length as i64) * 1000,
+        };
+        self.spawn_resolve(gen_id, id, &source, meta);
+    }
+
+    pub fn handle_stream_resolved(
+        &mut self,
+        generation: u64,
+        track_id: usize,
+        result: Result<ResolvedStream, String>,
+    ) {
+        if generation != self.load_gen {
+            return;
+        }
+        match result {
+            Ok(stream) => {
+                if let Some((g, id, meta)) = self.pending.take() {
+                    if g != generation || id != track_id {
+                        return;
+                    }
+                    self.engine.load(generation, track_id, stream.url, meta);
+                    if self.resume_pos > 0.5 {
+                        self.pending_seek = Some(self.resume_pos);
+                    }
+                    self.resume_pos = 0.0;
+                    // `engine.pause()` was issued while resolving; start playback now if still desired.
+                    if self.desired_playing {
+                        self.engine.play();
+                    }
+                }
+            }
+            Err(msg) => {
+                self.pending = None;
+                self.desired_playing = false;
+                self.track_error = Some(msg.clone());
+                self.engine.fail(&msg);
+            }
+        }
+    }
+
+    pub fn toggle_play(&mut self, play: &mut PlaybackState, cat: &Catalog) {
+        let state = self.engine.status.state();
+        match state {
+            EngineState::Playing => {
+                self.desired_playing = false;
+                self.engine.pause();
+                play.playing = false;
+            }
+            EngineState::Paused => {
+                self.desired_playing = true;
+                self.engine.play();
+            }
+            EngineState::Resolving => {
+                // The stream URL is still being resolved: only remember the user's intent.
+                self.desired_playing = !self.desired_playing;
+                if !self.desired_playing {
+                    self.engine.pause();
+                }
+            }
+            EngineState::Loading | EngineState::Buffering | EngineState::Seeking => {
+                if self.desired_playing {
+                    self.desired_playing = false;
+                    self.engine.pause();
+                } else {
+                    self.desired_playing = true;
+                    // Resume playback of the source that is already opening.
+                    self.engine.play();
+                }
+            }
+            EngineState::Idle | EngineState::Ended | EngineState::Error => {
+                self.load_current(play.id(), cat);
+            }
+        }
+    }
+
+    pub fn pause(&mut self) {
+        self.desired_playing = false;
+        self.engine.pause();
+    }
+
+    pub fn seek(&mut self, play: &mut PlaybackState, pos: f32) {
+        let state = self.engine.status.state();
+        if matches!(
+            state,
+            EngineState::Playing
+                | EngineState::Paused
+                | EngineState::Buffering
+                | EngineState::Seeking
+        ) && self.loaded_track == Some(play.id())
+        {
+            self.engine.seek(pos as f64);
+        } else {
+            self.resume_pos = pos.max(0.0) as f64;
+        }
+        play.pos = pos.max(0.0);
+    }
+
+    /// Restarts the current track from the beginning (repeat-one on natural end).
+    pub fn restart_current(&mut self) {
+        self.desired_playing = true;
+        self.engine.seek(0.0);
+        self.engine.play();
+    }
+
+    /// Polls the native engine and mirrors its real state into `PlaybackState`.
+    pub fn sync_playback(&mut self, play: &mut PlaybackState, cat: &Catalog) -> PlaybackTick {
+        if (play.volume - self.last_volume).abs() > 0.004 {
+            self.last_volume = play.volume.clamp(0.0, 1.0);
+            self.engine.set_volume(self.last_volume);
+        }
+        if play.muted != self.last_muted {
+            self.last_muted = play.muted;
+            self.engine.set_muted(self.last_muted);
+        }
+        let status = &self.engine.status;
+        let st = status.state();
+        let id = play.id();
+        let track_len = cat.tracks.get(id).map(|t| t.length as f32).unwrap_or(0.0);
+        play.loading = matches!(
+            st,
+            EngineState::Resolving
+                | EngineState::Loading
+                | EngineState::Buffering
+                | EngineState::Seeking
+        );
+        match st {
+            EngineState::Playing => {
+                play.playing = true;
+                play.loading = false;
+                play.pos = status.position() as f32;
+            }
+            EngineState::Paused => {
+                play.playing = false;
+                if self.loaded_track == Some(id) && self.pending.is_none() {
+                    play.pos = status.position() as f32;
+                }
+            }
+            EngineState::Seeking => {
+                play.playing = self.desired_playing;
+                play.pos = status.position() as f32;
+            }
+            EngineState::Buffering | EngineState::Loading => {
+                play.playing = false;
+            }
+            EngineState::Resolving => {
+                play.playing = false;
+                if self.loaded_track == Some(id) {
+                    play.pos = 0.0;
+                }
+            }
+            EngineState::Error => {
+                play.playing = false;
+                play.loading = false;
+                play.error = status
+                    .error()
+                    .or_else(|| self.track_error.clone())
+                    .or_else(|| Some("Не удалось загрузить композицию".into()));
+            }
+            EngineState::Ended | EngineState::Idle => {
+                play.playing = false;
+            }
+        }
+        if !matches!(st, EngineState::Error) {
+            play.error = self.track_error.clone();
+        }
+        let dur = status.duration();
+        if dur > 0.5 && (st == EngineState::Playing || st == EngineState::Paused) {
+            play.duration = dur as f32;
+        } else if track_len > 0.0 {
+            play.duration = track_len;
+        }
+        if play.pos > play.duration && play.duration > 0.0 {
+            play.pos = play.duration;
+        }
+
+        let ended = status.ended_seq();
+        if ended != self.seen_ended {
+            self.seen_ended = ended;
+            if st == EngineState::Ended {
+                return PlaybackTick::Ended;
+            }
+        }
+        let failed = status.failed_seq();
+        if failed != self.seen_failed {
+            self.seen_failed = failed;
+            self.desired_playing = false;
+            let msg = status
+                .error()
+                .or_else(|| self.track_error.clone())
+                .unwrap_or_else(|| "Не удалось загрузить композицию".into());
+            play.playing = false;
+            play.loading = false;
+            play.error = Some(msg.clone());
+            return PlaybackTick::Failed(msg);
+        }
+        let opened = status.opened_seq();
+        if opened != self.seen_opened {
+            self.seen_opened = opened;
+            // A fresh source has been opened: apply a pending resume position.
+            if let Some(target) = self.pending_seek.take() {
+                self.engine.seek(target);
+                play.pos = target as f32;
+            }
+        }
+        PlaybackTick::None
+    }
+
+    pub fn take_media_commands(&self) -> Vec<MediaCommand> {
+        self.engine.take_media_commands()
+    }
+}
+
+/// Path for per-account cached state (used by storage and account switching).
+pub fn state_path(account_id: i64) -> std::path::PathBuf {
+    account_data_dir(account_id).join("state.json")
+}
+
+/// Global settings file shared by all accounts.
+pub fn global_settings_path() -> std::path::PathBuf {
+    data_dir().join("settings.json")
+}
+
+/// Saves the protected session for an account and updates `accounts.json`.
+pub fn save_session(
+    store: &mut AccountStore,
+    profile: &VkProfile,
+    bundle: &crate::vk::TokenBundle,
+) -> Result<(), String> {
+    store.upsert(profile);
+    store.save().map_err(|e| e.to_string())?;
+    let secret = AccountSecret {
+        access_token: bundle.access_token.clone(),
+        refresh_token: bundle.refresh_token.clone().unwrap_or_default(),
+        exchange_token: String::new(),
+        saved_at: now_ts(),
+    };
+    store_secret(profile.id, &secret)
+}
+
+#[test]
+#[ignore = "Requires a signed-in Wavely account and network access"]
+fn live_catalog_summary() {
+    let mut b = Backend::new(false);
+    let id = b.store.active().expect("No active account").id;
+    assert!(b.activate(id).is_ok());
+    let api = &b.session.as_ref().unwrap().music;
+    b.rt.block_on(async {
+        let catalog = api.audio_catalog(None, None).await.ok().unwrap();
+        for section in catalog.sections {
+            let feed = api.section(&section.id, None).await.ok().unwrap();
+            let count = feed
+                .blocks
+                .iter()
+                .map(|b| b.audios.len() + b.playlists.len() + b.links.len() + b.artists.len())
+                .sum::<usize>();
+            println!("{}: {} items", section.title, count);
+        }
+        let v = api
+            .client
+            .call(
+                "video.search",
+                &[("q", "алёна швец. клип".into()), ("count", "5".into())],
+            )
+            .await
+            .ok()
+            .unwrap();
+        let videos = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(crate::vk::music_video)
+            .count();
+        println!("Search videos {videos}");
+        assert!(videos > 0);
+        let mix = api.mix_settings("common").await.ok().unwrap();
+        assert!(
+            mix["settings"]["mix_categories"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+        );
+    });
+    let seq = b.search("алёна швец.".into());
+    let BackendEvent::Search {
+        seq: received,
+        result: Ok(feed),
+        ..
+    } =
+        b.rx.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap()
+    else {
+        panic!("search failed")
+    };
+    assert_eq!(received, seq);
+    println!(
+        "artists {} tracks {}",
+        feed.artists.len(),
+        feed.audios.len()
+    );
+    let artist = feed
+        .artists
+        .iter()
+        .find(|a| a.name.to_lowercase().contains("швец"))
+        .unwrap();
+    let api = &b.session.as_ref().unwrap().music;
+    let page =
+        b.rt.block_on(api.artist_page("", &artist.name))
+            .map_err(|e| e.user_message())
+            .unwrap();
+    let row = page
+        .blocks
+        .iter()
+        .find(|r| r.data_type == "music_audios")
+        .unwrap();
+    let extra =
+        b.rt.block_on(api.browse_section(&format!("more:{}", row.id), row.next_from.as_deref()))
+            .ok()
+            .unwrap();
+    println!(
+        "artist songs {} + {}, biography {}",
+        row.audios.len(),
+        extra.audios.len(),
+        page.artists.iter().any(|a| !a.bio.is_empty())
+    );
+    assert!(!extra.audios.is_empty());
+    let videos = page
+        .blocks
+        .iter()
+        .flat_map(|b| &b.links)
+        .filter(|l| l.destination.starts_with("video:"))
+        .count();
+    println!("Artist videos {videos}");
+    assert!(videos > 0);
+    assert!(
+        feed.artists
+            .iter()
+            .any(|a| a.name.to_lowercase().contains("швец"))
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn live_mix_batches() {
+    let b = Backend::new(false);
+    let mut b = b;
+    let id = b.store.active().unwrap().id;
+    assert!(b.activate(id).is_ok());
+    let api = &b.session.as_ref().unwrap().music;
+    b.rt.block_on(async {
+        for name in ["vk_mix", "common"] {
+            let mut seen = std::collections::BTreeSet::new();
+            for n in 0..3 {
+                let r = api
+                    .client
+                    .call("audio.getStreamMixAudios", &[("mix_id", name.into())])
+                    .await;
+                match r {
+                    Ok(v) => {
+                        let tracks = v
+                            .as_array()
+                            .or_else(|| v["items"].as_array())
+                            .or_else(|| v["audios"].as_array());
+                        let added = tracks
+                            .into_iter()
+                            .flatten()
+                            .filter_map(crate::vk::VkAudio::from_json)
+                            .filter(|a| seen.insert(a.key()))
+                            .count();
+                        println!("{name} {n} added {added}");
+                    }
+                    Err(_) => println!("failed {name}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[ignore]
+#[test]
+fn live_release_titles() {
+    let mut b = Backend::new(false);
+    let id = b.store.active().unwrap().id;
+    assert!(b.activate(id).is_ok());
+    let api = &b.session.as_ref().unwrap().music;
+    b.rt.block_on(async {
+        let artist = api.artist_page("", "плм").await;
+        if let Ok(page) = artist {
+            println!(
+                "releases {} covers {} >256 {}",
+                page.playlists.len(),
+                page.audios.iter().filter(|a| a.cover_url.is_some()).count(),
+                page.audios
+                    .iter()
+                    .filter(|a| a.cover_url.as_ref().is_some_and(|s| s.len() > 256))
+                    .count()
+            );
+            for a in page
+                .audios
+                .iter()
+                .filter(|a| a.album_title.is_empty())
+                .take(2)
+            {
+                if let (Some(owner), Some(id)) = (a.album_owner_id, a.album_id) {
+                    let result = api
+                        .client
+                        .call(
+                            "audio.getPlaylistById",
+                            &[
+                                ("owner_id", owner.to_string()),
+                                ("playlist_id", id.to_string()),
+                            ],
+                        )
+                        .await;
+                    println!(
+                        "release title resolved {}",
+                        result.as_ref().is_ok_and(|v| !crate::vk::release_title(
+                            v.get("playlist").unwrap_or(v)
+                        )
+                        .is_empty())
+                    );
+                }
+            }
+        } else {
+            println!("artist unavailable");
+        }
+    });
+}
+
+#[test]
+#[ignore]
+fn live_for_you_summary() {
+    let mut b = Backend::new(false);
+    let id = b.store.active().unwrap().id;
+    assert!(b.activate(id).is_ok());
+    let api = &b.session.as_ref().unwrap().music;
+    b.rt.block_on(async {
+        println!(
+            "recommendations {:?}",
+            api.browse_section("for-you", None)
+                .await
+                .ok()
+                .map(|a| a.audios.len())
+        );
+        println!(
+            "artist via slug {:?}",
+            api.artist("mashaimedved")
+                .await
+                .ok()
+                .map(|a| (a.blocks.len(), a.artists.len()))
+        );
+        println!(
+            "playlist counts {:?}",
+            api.playlists(id)
+                .await
+                .ok()
+                .map(|p| (p.len(), p.iter().filter(|x| x.owner_id == id).count()))
+        );
+        let (a, total) = api.my_tracks(id, 0, 20).await.unwrap();
+        println!(
+            "library {} first page with dates {}, own {}",
+            total,
+            a.iter().filter(|a| a.date.is_some()).count(),
+            a.iter().filter(|a| a.owner_id == id).count()
+        );
+    });
+}
+
+#[test]
+#[ignore = "Uses a local Wavely sign-in. Never logs token values."]
+fn live_prepare_renewal() {
+    let mut b = Backend::new(false);
+    let id = b.store.active().unwrap().id;
+    assert!(b.activate(id).is_ok());
+    let session = b.session.as_ref().unwrap();
+    b.rt.block_on(async {
+        session.client.prepare_session().await;
+        let prepared = read_secret(id).is_some_and(|s| !s.exchange_token.is_empty());
+        println!("Protected renewal key available: {prepared}");
+        assert!(prepared);
+        assert!(b.auth.profile_with(&session.client, Some(id)).await.is_ok());
+    });
+}
