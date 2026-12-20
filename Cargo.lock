@@ -4977,7 +4977,7 @@ dependencies = [
 
 [[package]]
 name = "wavely"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -4992,14 +4992,17 @@ dependencies = [
  "roxmltree",
  "rustybuzz",
  "scraper",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "time",
  "tokio",
  "unicode-segmentation",
  "url",
  "windows",
+ "windows-sys 0.61.2",
  "winresource",
  "wry",
 ]

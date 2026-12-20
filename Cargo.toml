@@ -1,6 +1,6 @@
 [package]
 name = "wavely"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 description = "Wavely — независимый музыкальный клиент для VK Музыки."
 license = "BSD-2-Clause"
@@ -33,11 +33,14 @@ rand = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream", "blocking"] }
 sha2 = "0.10"
+semver = "1"
+tempfile = "3"
 base64 = "0.22"
 url = "2"
 qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features=["Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
 wry = { version="0.53", default-features=false, features=["os-webview"] }
 windows = { version = "0.61", features = [
     "System_Profile",

@@ -21,6 +21,7 @@ mod review;
 mod settings;
 mod shell;
 mod tracks;
+mod update_prompt;
 use crate::{
     effects::Shader,
     images::{DEFAULT, Images, Palette},
@@ -147,6 +148,7 @@ pub struct App {
     menu: Option<(Menu, Pos2)>,
     popup_state: menus::Popups,
     prefs: settings::Center,
+    updates: crate::updates::Updater,
     theme_frame: Option<Theme>,
     previous_theme: usize,
     theme_time: f64,
@@ -343,6 +345,7 @@ impl App {
             menu: None,
             popup_state: Default::default(),
             prefs: Default::default(),
+            updates: crate::updates::Updater::new(!demo, c),
             theme_frame: None,
             previous_theme: usize::MAX,
             theme_time: 0.,
@@ -2519,11 +2522,13 @@ impl eframe::App for App {
             self.export_log();
         }
         self.poll_files(c);
+        self.updates.poll();
         if self.login.is_some() {
             self.bulk = Default::default();
             self.discord.stop();
             self.poll_login(c, frame);
             if self.login.is_some() {
+                self.update_prompt(c);
                 return;
             }
             self.last_activity = self.now;
@@ -2633,6 +2638,9 @@ impl eframe::App for App {
                     );
                 }
             });
+        if self.dialog.is_none() && !self.account_dialog && self.mini == 0 {
+            self.update_prompt(c);
+        }
         self.s.settings.mode = self.panel;
         if self.s.play.playing
             || self.s.play.loading

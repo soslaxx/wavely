@@ -72,11 +72,7 @@ const GROUPS: [(&str, &str, &str); 19] = [
         "sun",
         "Уменьшение движения и доступность",
     ),
-    (
-        "О приложении",
-        "info",
-        "Версия, диагностика и экспорт логов",
-    ),
+    ("О приложении", "info", "Версия, обновления и диагностика"),
 ];
 #[derive(Default)]
 pub(super) struct Center {
@@ -368,7 +364,7 @@ impl App {
                     let mut found = false;
                     let query = self.prefs.query.to_lowercase();
                     for (j, (name, ic, summary)) in GROUPS.iter().enumerate() {
-                        let aliases=if j==18 {"журнал логи логов отчет отчёт диагностика экспорт log export diagnostic"} else {""};
+                        let aliases=if j==18 {"журнал логи логов отчет отчёт диагностика экспорт обновить версия сайт log export diagnostic update website"} else {""};
                         if format!("{name} {summary} {aliases}")
                             .to_lowercase()
                             .contains(query.trim())
@@ -1133,10 +1129,24 @@ impl App {
             MUTED,
         );
         u.add_space(19.);
+        self.update_controls(u);
+        u.add_space(15.);
         self.diagnostic_controls(u);
         u.add_space(19.);
         heading(u, "Разработчик и проект");
         let links = [
+            (
+                "Сайт Wavely",
+                "wavely.soslaxx.xyz",
+                "https://wavely.soslaxx.xyz",
+                "compass",
+            ),
+            (
+                "Поддержать проект",
+                "soslaxx.xyz/donate",
+                "https://soslaxx.xyz/donate",
+                "heart",
+            ),
             ("Telegram", "@soslaxx", "https://t.me/soslaxx", "send"),
             (
                 "GitHub",

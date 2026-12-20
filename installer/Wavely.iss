@@ -14,7 +14,7 @@
 [Setup]
 AppId=Wavely
 AppName=Wavely
-AppVersion=0.4.4
+AppVersion=0.4.5
 AppPublisher=soslaxx
 AppPublisherURL=https://github.com/soslaxx/wavely
 AppSupportURL=https://github.com/soslaxx/wavely/issues
@@ -53,3 +53,10 @@ Name: "{autodesktop}\Wavely"; Filename: "{app}\Wavely.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Wavely.exe"; Description: "{cm:LaunchProgram,Wavely}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\Wavely.exe"; Flags: nowait runasoriginaluser; Check: RestartAfterUpdate
+
+[Code]
+function RestartAfterUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:WAVELYUPDATE|0}') = '1');
+end;

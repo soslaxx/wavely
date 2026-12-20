@@ -13,6 +13,7 @@ mod model;
 mod playback;
 mod storage;
 mod ui;
+mod updates;
 mod vk;
 use eframe::egui;
 fn main() -> eframe::Result {
