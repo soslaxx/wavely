@@ -5,6 +5,7 @@
 //! system media stack. A dedicated thread owns the `MediaPlayer`; the UI talks to
 //! it through commands and reads lock-free status atomics.
 
+use crate::diagnostics;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -161,7 +162,12 @@ impl AudioStatus {
         }
     }
     pub fn set_state(&self, state: EngineState) {
-        self.state.store(state as u8, Ordering::Release);
+        if self.state.swap(state as u8, Ordering::AcqRel) != state as u8 {
+            diagnostics::record(diagnostics::Event::State {
+                play: self.generation(),
+                state,
+            });
+        }
     }
 }
 
@@ -176,15 +182,19 @@ impl NativeAudioEngine {
         let (tx, rx) = mpsc::channel::<AudioCmd>();
         let status = Arc::new(AudioStatus::default());
         let thread_status = status.clone();
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("wavely-audio".into())
-            .spawn(move || engine_thread(rx, thread_status));
+            .spawn(move || engine_thread(rx, thread_status))
+            .is_err()
+        {
+            diagnostics::audio(0, "audio_thread_unavailable");
+        }
         Self { tx, status }
     }
 
     pub fn load(&self, generation: u64, track_id: usize, url: String, meta: TrackMeta) {
-        self.status.set_state(EngineState::Loading);
         self.status.generation.store(generation, Ordering::Release);
+        self.status.set_state(EngineState::Loading);
         self.status
             .track_id
             .store(track_id as u64, Ordering::Release);
@@ -209,8 +219,8 @@ impl NativeAudioEngine {
 
     /// Marks a new load request as resolving before the stream URL is known.
     pub fn mark_resolving(&self, generation: u64, track_id: usize, duration_ms: i64) {
-        self.status.set_state(EngineState::Resolving);
         self.status.generation.store(generation, Ordering::Release);
+        self.status.set_state(EngineState::Resolving);
         self.status
             .track_id
             .store(track_id as u64, Ordering::Release);
@@ -352,9 +362,19 @@ mod platform {
             let _ = player.MediaFailed(
                 &TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(
                     move |_sender, args| {
-                        let msg = args
-                            .unwrap()
-                            .ErrorMessage()
+                        let detail = args.as_ref();
+                        let category = detail.and_then(|a| a.Error().ok()).map_or(-1, |e| e.0);
+                        let code = detail
+                            .and_then(|a| a.ExtendedErrorCode().ok())
+                            .map_or(0, |e| e.0);
+                        diagnostics::windows_error(
+                            ev.status.generation(),
+                            "media_failed",
+                            category,
+                            code,
+                        );
+                        let msg = detail
+                            .and_then(|a| a.ErrorMessage().ok())
                             .map(|m| m.to_string())
                             .unwrap_or_default();
                         if let Ok(mut slot) = ev.status.error.lock() {
@@ -489,7 +509,11 @@ mod platform {
     }
 
     pub fn run(rx: mpsc::Receiver<AudioCmd>, status: Arc<AudioStatus>) {
-        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        if let Err(e) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            diagnostics::windows_error(0, "winrt_init", -1, e.code().0);
+        }
+        let mut opening_since = None;
+        let mut awaiting_progress = false;
         let mut ctx: Option<PlayerCtx> = None;
         let mut desired_playing = false;
         loop {
@@ -512,6 +536,7 @@ mod platform {
                     if ctx.is_none() {
                         match MediaPlayer::new() {
                             Ok(player) => {
+                                diagnostics::audio(0, "windows_player_ready");
                                 let _ = player.SetAutoPlay(false);
                                 let _ = player.SetAudioCategory(MediaPlayerAudioCategory::Media);
                                 let (opened, ended, failed) = setup_events(&player, &status);
@@ -534,6 +559,12 @@ mod platform {
                                 });
                             }
                             Err(e) => {
+                                diagnostics::windows_error(
+                                    status.generation(),
+                                    "create_player",
+                                    -1,
+                                    e.code().0,
+                                );
                                 if let Ok(mut slot) = status.error.lock() {
                                     *slot =
                                         Some(format!("Системный проигрыватель недоступен: {e}"));
@@ -554,6 +585,9 @@ mod platform {
                         } => {
                             let _ = c.player.Pause();
                             c.load_generation = generation;
+                            diagnostics::audio(generation, "open_requested");
+                            opening_since = Some(std::time::Instant::now());
+                            awaiting_progress = true;
                             c.awaiting_open = true;
                             c.seek_target = None;
                             c.opened_seen = c.opened.load(Ordering::Acquire);
@@ -569,11 +603,16 @@ mod platform {
                                 *e = None;
                             }
                             update_smtc_meta(c, &meta);
+                            let mut stage = "uri";
                             let result = (|| -> windows::core::Result<()> {
                                 let uri = Uri::CreateUri(&HSTRING::from(url.as_str()))?;
+                                stage = "create_source";
                                 let source = MediaSource::CreateFromUri(&uri)?;
+                                stage = "create_item";
                                 let item = MediaPlaybackItem::Create(&source)?;
+                                stage = "set_source";
                                 c.player.SetSource(&item)?;
+                                stage = "initial_position";
                                 c.player
                                     .PlaybackSession()?
                                     .SetPosition(TimeSpan { Duration: 0 })?;
@@ -583,10 +622,18 @@ mod platform {
                                 Ok(()) => {
                                     status.set_state(EngineState::Loading);
                                     if desired_playing {
-                                        let _ = c.player.Play();
+                                        if let Err(e) = c.player.Play() {
+                                            diagnostics::windows_error(
+                                                c.load_generation,
+                                                "play",
+                                                -1,
+                                                e.code().0,
+                                            );
+                                        }
                                     }
                                 }
                                 Err(e) => {
+                                    diagnostics::windows_error(generation, stage, -1, e.code().0);
                                     if let Ok(mut slot) = status.error.lock() {
                                         *slot = Some(format!("Не удалось открыть композицию: {e}"));
                                     }
@@ -598,7 +645,14 @@ mod platform {
                         }
                         AudioCmd::Play => {
                             desired_playing = true;
-                            let _ = c.player.Play();
+                            if let Err(e) = c.player.Play() {
+                                diagnostics::windows_error(
+                                    c.load_generation,
+                                    "play",
+                                    -1,
+                                    e.code().0,
+                                );
+                            }
                         }
                         AudioCmd::Pause => {
                             desired_playing = false;
@@ -636,6 +690,11 @@ mod platform {
                 }
                 Event::Tick => {
                     let Some(c) = ctx.as_mut() else { continue };
+                    // The Windows session can still describe the previous source
+                    // or report None after failure. Only a new load can retry it.
+                    if matches!(status.state(), EngineState::Resolving | EngineState::Error) {
+                        continue;
+                    }
                     let opened_now = c.opened.load(Ordering::Acquire);
                     let ended_now = c.ended.load(Ordering::Acquire);
                     let failed_now = c.failed.load(Ordering::Acquire);
@@ -659,6 +718,7 @@ mod platform {
                             continue;
                         }
                         if opened_new {
+                            diagnostics::audio(c.load_generation, "media_opened");
                             c.awaiting_open = false;
                             status.opened_seq.fetch_add(1, Ordering::Release);
                             if let Ok(session) = c.player.PlaybackSession() {
@@ -668,6 +728,10 @@ mod platform {
                                 }
                             }
                         } else {
+                            if opening_since.is_some_and(|t| t.elapsed().as_secs() >= 12) {
+                                diagnostics::audio(c.load_generation, "opening_over_12s");
+                                opening_since = None;
+                            }
                             continue;
                         }
                     }
@@ -692,6 +756,10 @@ mod platform {
                             status.duration_ms.store(dur, Ordering::Relaxed);
                         }
                         let ps = session.PlaybackState().unwrap_or(MediaPlaybackState::None);
+                        if awaiting_progress && ps == MediaPlaybackState::Playing && pos > 0 {
+                            diagnostics::audio(c.load_generation, "position_advancing");
+                            awaiting_progress = false;
+                        }
                         let next = match ps {
                             MediaPlaybackState::Playing => {
                                 c.seek_target = None;

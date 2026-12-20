@@ -210,7 +210,9 @@ impl App {
             if liked { "circle-check" } else { "circle-plus" },
             if liked { accent(u) } else { MUTED },
         );
-        if a.vk_tip(if liked {
+        if a.vk_tip(if self.s.duplicate_likes.contains(&id) {
+            "Несколько копий в моей музыке"
+        } else if liked {
             "Удалить из моей музыки"
         } else {
             "В мою музыку"

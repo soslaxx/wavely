@@ -4,6 +4,7 @@ use crate::accounts::{
     AccountSecret, AccountStore, account_data_dir, data_dir, now_ts, read_secret, store_secret,
 };
 use crate::audio::{EngineState, MediaCommand, NativeAudioEngine, TrackMeta};
+use crate::diagnostics::{self, Event as Diagnostic};
 use crate::model::{Catalog, TrackSource};
 use crate::playback::PlaybackState;
 use crate::vk::{
@@ -129,6 +130,11 @@ pub enum BackendEvent {
         audios: Vec<VkAudio>,
         error: Option<String>,
     },
+    Recording {
+        generation: u64,
+        key: String,
+        recording: String,
+    },
     StreamResolved {
         generation: u64,
         track_id: usize,
@@ -249,8 +255,11 @@ impl Backend {
         self.store.set_active(account_id);
         self.store.touch(account_id);
         let _ = self.store.save();
-        let client = VkClient::new(secret.access_token, self.store.device_id.clone())
-            .with_session(account_id, secret.exchange_token);
+        let client = VkClient::new(secret.access_token, self.store.device_id.clone()).with_session(
+            account_id,
+            secret.exchange_token,
+            secret.expires_at,
+        );
         let music = VkMusic::new(client.clone(), account_id);
         let profile = VkProfile {
             id: account_id,
@@ -270,12 +279,12 @@ impl Backend {
         });
         // A temporary outage at startup or after rotation must not leave the
         // session without a renewal key until the next restart. No VK request
-        // is made while the key exists. Do not retain logged-out accounts.
+        // is made while the key exists and access is not nearing expiry.
         let weak = Arc::downgrade(&active);
         self.session = Some(active);
         self.rt.spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 let Some(session) = weak.upgrade() else { break };
                 session.client.prepare_session().await;
             }
@@ -383,6 +392,11 @@ impl Backend {
             }
             match result {
                 Ok((audios, total)) => {
+                    diagnostics::record(Diagnostic::Library {
+                        offset,
+                        received: audios.len(),
+                        total,
+                    });
                     let _ = tx.send(BackendEvent::TracksPage {
                         account_id,
                         generation: gen_id,
@@ -882,6 +896,34 @@ impl Backend {
         }
     }
 
+    // One bounded, read-only migration for recordings in pre-0.4.1 history.
+    pub fn upgrade_history(&self, keys: Vec<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (generation, token) = self.generation_token();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(rows) = session.music.audio_by_id(&keys).await {
+                for audio in rows {
+                    if token.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    if !audio.recording.is_empty() {
+                        let _ = tx.send(BackendEvent::Recording {
+                            generation,
+                            key: audio.key(),
+                            recording: audio.recording,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
     pub fn library_change(&self, id: usize, audio: VkAudio, add: bool) {
         let Some(session) = self.session.clone() else {
             return;
@@ -891,28 +933,50 @@ impl Backend {
         let account_id = session.account_id;
         self.rt.spawn(async move {
             let api = &session.music;
-            let result =
-                if add {
-                    match api.add_audio(&audio).await {
-                        Ok(new_id) => {
-                            // The saved copy usually has a different owner AND audio id.
-
-                            let fresh = api.my_tracks(account_id, 0, 50).await.ok().and_then(
-                                |(rows, _)| {
-                                    rows.into_iter().find(|row| {
-                                        row.owner_id == account_id && Some(row.id) == new_id
-                                    })
-                                },
-                            );
-                            Ok(fresh)
+            let result = if add {
+                match api.add_audio(&audio).await {
+                    Ok(new_id) => {
+                        // The saved copy can have a new owner and audio id.
+                        // audio.get may still be serving an older first page.
+                        let mut fresh = None;
+                        if let Some(new_id) = new_id {
+                            let key = format!("{account_id}_{new_id}");
+                            fresh = api.audio_by_id(&[key]).await.ok().and_then(|rows| {
+                                rows.into_iter().find(|row| {
+                                    row.owner_id == account_id
+                                        && row.id == new_id
+                                        && audio.matches_copy(row)
+                                })
+                            });
                         }
-                        Err(e) => Err(e),
+                        if fresh.is_none() {
+                            for delay in [0, 650, 1400] {
+                                if delay > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(delay))
+                                        .await;
+                                }
+                                if let Ok((rows, _)) = api.my_tracks(account_id, 0, 50).await {
+                                    fresh = rows.into_iter().find(|row| {
+                                        row.owner_id == account_id
+                                            && (Some(row.id) == new_id && audio.matches_copy(row)
+                                                || !audio.recording.is_empty()
+                                                    && audio.recording == row.recording)
+                                    });
+                                }
+                                if fresh.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(fresh)
                     }
-                } else {
-                    api.delete_audio(audio.owner_id, audio.id)
-                        .await
-                        .map(|_| None)
-                };
+                    Err(e) => Err(e),
+                }
+            } else {
+                api.delete_audio(audio.owner_id, audio.id)
+                    .await
+                    .map(|_| None)
+            };
             if token.load(Ordering::Acquire) != generation {
                 return;
             }
@@ -1225,6 +1289,7 @@ impl Backend {
         meta: TrackMeta,
     ) {
         let Some(session) = self.session.clone() else {
+            diagnostics::audio(gen_id, "no_session");
             self.track_error = Some("Требуется вход в аккаунт VK".into());
             self.engine.fail("Требуется вход в аккаунт VK");
             return;
@@ -1259,21 +1324,39 @@ impl Backend {
             let mut resolved: Option<ResolvedStream> = None;
             let mut err_msg: Option<String> = None;
             if !key.is_empty() && owner_id != 0 {
-                match session.music.audio_by_id(&[key.clone()]).await {
+                diagnostics::audio(gen_id, "request_stream");
+                match session.music.audio_by_id(std::slice::from_ref(&key)).await {
                     Ok(list) => {
-                        if let Some(a) = list.into_iter().find(|a| a.key() == key).or_else(|| None)
-                        {
+                        if let Some(a) = list.into_iter().find(|a| a.key() == key) {
+                            if !a.recording.is_empty() {
+                                let _ = tx.send(BackendEvent::Recording {
+                                    generation: account_gen,
+                                    key: key.clone(),
+                                    recording: a.recording.clone(),
+                                });
+                            }
                             if let Some((t, u)) = a.best_stream() {
                                 resolved = Some(ResolvedStream {
                                     url: u,
                                     stream_type: t,
                                 });
                             } else {
+                                diagnostics::audio(
+                                    gen_id,
+                                    if a.streams.is_empty() {
+                                        "no_stream_url"
+                                    } else {
+                                        "unsupported_formats"
+                                    },
+                                );
                                 err_msg = Some("Эта композиция недоступна".into());
                             }
+                        } else {
+                            diagnostics::audio(gen_id, "no_matching_row");
                         }
                     }
                     Err(e) => {
+                        diagnostics::audio(gen_id, "stream_request_failed");
                         if e.is_expired() {
                             if token.load(Ordering::Acquire) == account_gen {
                                 let _ = tx.send(BackendEvent::SessionExpired {
@@ -1293,7 +1376,7 @@ impl Backend {
                 if let Some(u) = url.clone() {
                     resolved = Some(ResolvedStream {
                         url: u,
-                        stream_type: "mp3".into(),
+                        stream_type: "fallback".into(),
                     });
                 } else {
                     err_msg = Some("Эта композиция недоступна".into());
@@ -1315,15 +1398,18 @@ impl Backend {
     /// Loads (or reloads) the current track of the queue using a stable VK source.
     pub fn load_current(&mut self, id: usize, cat: &Catalog) {
         let Some(track) = cat.tracks.get(id) else {
+            diagnostics::audio(self.load_gen + 1, "missing_track");
             self.track_error = Some("Трек не найден".into());
             return;
         };
         let Some(source) = track.source.clone() else {
+            diagnostics::audio(self.load_gen + 1, "missing_source");
             self.track_error = Some("Этот трек недоступен для воспроизведения".into());
             return;
         };
         self.load_gen += 1;
         let gen_id = self.load_gen;
+        diagnostics::audio(gen_id, "selected");
         self.loaded_track = Some(id);
         self.desired_playing = true;
         self.pending = None;
@@ -1352,6 +1438,7 @@ impl Backend {
         result: Result<ResolvedStream, String>,
     ) {
         if generation != self.load_gen {
+            diagnostics::audio(generation, "superseded");
             return;
         }
         match result {
@@ -1360,6 +1447,11 @@ impl Backend {
                     if g != generation || id != track_id {
                         return;
                     }
+                    diagnostics::record(diagnostics::source(
+                        generation,
+                        &stream.stream_type,
+                        &stream.url,
+                    ));
                     self.engine.load(generation, track_id, stream.url, meta);
                     if self.resume_pos > 0.5 {
                         self.pending_seek = Some(self.resume_pos);
@@ -1372,6 +1464,7 @@ impl Backend {
                 }
             }
             Err(msg) => {
+                diagnostics::audio(generation, "resolve_failed");
                 self.pending = None;
                 self.desired_playing = false;
                 self.track_error = Some(msg.clone());
@@ -1575,6 +1668,7 @@ pub fn save_session(
         refresh_token: bundle.refresh_token.clone().unwrap_or_default(),
         exchange_token: String::new(),
         saved_at: now_ts(),
+        expires_at: crate::vk::client::expiry(now_ts(), bundle.expires_in),
     };
     store_secret(profile.id, &secret)
 }

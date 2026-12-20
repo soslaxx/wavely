@@ -1,5 +1,7 @@
 use super::{API_BASE, API_VERSION, USER_AGENT};
+use crate::diagnostics::{self, Event};
 use serde_json::Value;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -175,15 +177,23 @@ pub struct VkClient {
     replies: Option<Arc<std::sync::Mutex<std::collections::VecDeque<(String, Value)>>>>,
 }
 
+pub(crate) fn expiry(now: i64, ttl: i64) -> i64 {
+    if ttl > 0 { now.saturating_add(ttl) } else { 0 }
+}
+
 struct Renewal {
+    expires_at: AtomicI64,
+    next_attempt: AtomicI64,
     id: i64,
     exchange: tokio::sync::Mutex<String>,
 }
 impl VkClient {
-    pub fn with_session(mut self, id: i64, exchange: String) -> Self {
+    pub fn with_session(mut self, id: i64, exchange: String, expires_at: i64) -> Self {
         self.renewal = Some(Arc::new(Renewal {
             id,
             exchange: tokio::sync::Mutex::new(exchange),
+            expires_at: AtomicI64::new(expires_at),
+            next_attempt: AtomicI64::new(0),
         }));
         self
     }
@@ -215,6 +225,7 @@ impl VkClient {
         previous: &str,
         next: &str,
         exchange: &str,
+        expires_at: i64,
     ) -> Result<(), VkError> {
         #[cfg(test)]
         if self.replies.is_some() {
@@ -226,6 +237,7 @@ impl VkClient {
         }
         secret.access_token = next.into();
         secret.exchange_token = exchange.into();
+        secret.expires_at = expires_at;
         secret.saved_at = crate::accounts::now_ts();
         match crate::accounts::replace_secret(id, previous, &secret) {
             Ok(true) => Ok(()),
@@ -237,15 +249,44 @@ impl VkClient {
     }
     pub async fn prepare_session(&self) {
         let Some(r) = &self.renewal else { return };
+        let now = crate::accounts::now_ts();
+        self.renew_if_due(now).await;
         let mut exchange = r.exchange.lock().await;
         if exchange.is_empty() {
             let token = self.token();
             if let Ok(key) = self.exchange(&token).await {
-                let _ = self.persist_session(r.id, &token, &token, &key);
+                let _ = self.persist_session(
+                    r.id,
+                    &token,
+                    &token,
+                    &key,
+                    r.expires_at.load(Ordering::Acquire),
+                );
                 *exchange = key;
             }
         }
     }
+    // Check wall time on wake and on the first API call after sleep. Only
+    // proactively rotate a key if VK provided an actual expiry.
+    async fn renew_if_due(&self, now: i64) {
+        let Some(r) = &self.renewal else { return };
+        let token = self.token();
+        let end = r.expires_at.load(Ordering::Acquire);
+        if end == 0 || end > now + 90 {
+            return;
+        }
+        let retry = r.next_attempt.load(Ordering::Acquire);
+        if retry > now
+            || r.next_attempt
+                .compare_exchange(retry, now + 60, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        // An early refresh can fail while the current token still works.
+        let _ = self.renew(&token).await;
+    }
+
     async fn renew(&self, previous: &str) -> Result<(), VkError> {
         let r = self.renewal.as_ref().ok_or(VkError::TokenExpired)?;
         let mut key = r.exchange.lock().await;
@@ -266,7 +307,9 @@ impl VkClient {
             ("client_secret", super::CLIENT_SECRET.into()),
         ];
         let v = self
-            .call_once("auth.refreshTokens", &params, previous)
+            // This method authenticates with the exchange key only.
+            // Supplying an expired access_token can cause error 5 before rotation.
+            .call_once("auth.refreshTokens", &params, "")
             .await?;
         let slot = &v["success"][0];
         if let Some(owner) = super::val_i64(slot, "user_id")
@@ -288,11 +331,16 @@ impl VkClient {
             return Err(VkError::Parse("Invalid renewal response".into()));
         };
         // Save the new access token even if obtaining the next exchange key fails.
-        self.persist_session(r.id, previous, next, "")?;
+        let ttl = super::val_i64(access, "expires_in")
+            .or_else(|| super::val_i64(slot, "expires_in"))
+            .unwrap_or_default();
+        let expires_at = expiry(crate::accounts::now_ts(), ttl);
+        self.persist_session(r.id, previous, next, "", expires_at)?;
+        r.expires_at.store(expires_at, Ordering::Release);
         self.set_token(next);
         key.clear();
         if let Ok(new_key) = self.exchange(next).await {
-            self.persist_session(r.id, next, next, &new_key)?;
+            self.persist_session(r.id, next, next, &new_key, expires_at)?;
             *key = new_key;
         }
         Ok(())
@@ -331,6 +379,7 @@ impl VkClient {
 
     /// Low level method call. Adds the standard auth/version/device parameters.
     pub async fn call(&self, method: &str, params: &[(&str, String)]) -> Result<Value, VkError> {
+        self.renew_if_due(crate::accounts::now_ts()).await;
         let token = self.token();
         let initial = self.call_once(method, params, &token).await;
         if self.renewal.is_none()
@@ -339,8 +388,25 @@ impl VkClient {
         {
             return initial;
         }
-        self.renew(&token).await?;
-        self.call_once(method, params, &self.token()).await
+        let result = match self.renew(&token).await {
+            Ok(()) => self.call_once(method, params, &self.token()).await,
+            Err(e) => Err(e),
+        };
+        // One endpoint rejecting an otherwise valid login must not log out
+        // the entire app. Verify identity without passing an explicit user id.
+        if result.as_ref().is_err_and(VkError::is_expired) {
+            let profile = self.call_once("users.get", &[], &self.token()).await?;
+            if self
+                .renewal
+                .as_ref()
+                .is_some_and(|r| super::val_i64(&profile[0], "id") == Some(r.id))
+            {
+                return Err(VkError::Unsupported(
+                    "VK отклонил запрос. Попробуйте позже".into(),
+                ));
+            }
+        }
+        result
     }
     async fn call_once(
         &self,
@@ -390,11 +456,30 @@ impl VkClient {
         if let Some(replies) = &self.replies {
             let (expected, reply) = replies.lock().unwrap().pop_front().unwrap();
             assert_eq!(method, expected);
+            if method == "auth.refreshTokens" {
+                assert!(!form.iter().any(|(k, _)| k == "access_token"));
+                assert!(
+                    form.iter()
+                        .any(|(k, v)| k == "exchange_tokens" && !v.is_empty())
+                );
+            }
             return unwrap_vk_response(reply);
         }
         let url = format!("{API_BASE}{method}");
+        let method = diagnostics::method(method);
         let mut attempt = 0u32;
         loop {
+            let started = std::time::Instant::now();
+            let log = |http, vk, result| {
+                diagnostics::record(Event::Api {
+                    method,
+                    attempt: attempt + 1,
+                    http,
+                    vk,
+                    result,
+                    ms: started.elapsed().as_millis(),
+                })
+            };
             let response = self
                 .http
                 .post(&url)
@@ -412,6 +497,9 @@ impl VkClient {
                         .and_then(|s| s.trim().parse::<f64>().ok());
                     let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
+                    if text.trim().is_empty() {
+                        log(status.as_u16(), 0, "empty_response");
+                    }
                     if !status.is_success() && text.trim().is_empty() {
                         if attempt < 3 {
                             attempt += 1;
@@ -420,11 +508,42 @@ impl VkClient {
                         }
                         return Err(VkError::Network(format!("HTTP {status}")));
                     }
-                    let value: Value = serde_json::from_str(&text)
-                        .map_err(|_| VkError::Parse(format!("HTTP {status}: invalid JSON")))?;
+                    let value: Value = serde_json::from_str(&text).map_err(|_| {
+                        if !text.trim().is_empty() {
+                            log(status.as_u16(), 0, "invalid_json");
+                        }
+                        VkError::Parse(format!("HTTP {status}: invalid JSON"))
+                    })?;
+                    let code = super::val_i64(&value["error"], "error_code").unwrap_or(0);
+                    if !status.is_success() || value.get("error").is_some() {
+                        log(status.as_u16(), code, "rejected");
+                    } else if method != "other" {
+                        log(
+                            status.as_u16(),
+                            0,
+                            if value["response"].is_null() {
+                                "missing_response"
+                            } else {
+                                "ok"
+                            },
+                        );
+                    }
                     (value, retry)
                 }
                 Err(e) => {
+                    log(
+                        0,
+                        0,
+                        if e.is_timeout() {
+                            "timeout"
+                        } else if e.is_connect() {
+                            "connect_failed"
+                        } else if e.is_redirect() {
+                            "redirect_failed"
+                        } else {
+                            "request_failed"
+                        },
+                    );
                     if attempt < 3 && (e.is_timeout() || e.is_connect() || e.is_request()) {
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(350 * (1 << attempt))).await;
@@ -485,7 +604,7 @@ mod renewal_tests {
     use super::*;
     use serde_json::json;
     fn mock(rows: Vec<(&str, Value)>) -> VkClient {
-        let mut c = VkClient::new("old", "test").with_session(1, String::new());
+        let mut c = VkClient::new("old", "test").with_session(1, String::new(), 0);
         c.replies = Some(Arc::new(std::sync::Mutex::new(
             rows.into_iter().map(|(k, v)| (k.into(), v)).collect(),
         )));
@@ -515,6 +634,30 @@ mod renewal_tests {
         other.renew("old").await.unwrap();
         assert_eq!(other.token(), "next");
         assert_eq!(*other.renewal.unwrap().exchange.lock().await, "second");
+    }
+    #[tokio::test]
+    async fn resumes_after_seven_hours_with_saved_exchange_key() {
+        let c = mock(vec![
+            ("auth.refreshTokens", json!({"response":{"success":[{"access_token":{"token":"next","expires_in":10800}}]}})),
+            ("execute.getUserInfo", json!({"response":{"exchange_token":"second"}})),
+            ("audio.get", json!({"response":42})),
+        ]).with_session(1, "saved".into(), expiry(crate::accounts::now_ts()-7*3600,10800));
+        assert_eq!(c.call("audio.get", &[]).await.unwrap(), 42);
+        assert_eq!(c.token(), "next");
+        assert!(
+            c.renewal.unwrap().expires_at.load(Ordering::Acquire)
+                > crate::accounts::now_ts() + 10790
+        );
+    }
+    #[tokio::test]
+    async fn method_error_does_not_log_out_a_valid_session() {
+        let c = mock(vec![
+            ("audio.get", json!({"error":{"error_code":1117}})),
+            ("auth.refreshTokens", json!({"response":{"success":[]}})),
+            ("users.get", json!({"response":[{"id":1}]})),
+        ])
+        .with_session(1, "saved".into(), 0);
+        assert!(!c.call("audio.get", &[]).await.unwrap_err().is_expired());
     }
     #[tokio::test]
     async fn renewal_rejects_another_account() {
@@ -551,9 +694,49 @@ mod renewal_tests {
             ("audio.get", json!({"error":{"error_code":15}})),
             ("audio.get", json!({"error":{"error_code":5}})),
             ("execute.getUserInfo", json!({"error":{"error_code":5}})),
+            ("users.get", json!({"error":{"error_code":5}})),
         ]);
         assert!(!c.call("audio.get", &[]).await.unwrap_err().is_expired());
         assert!(c.call("audio.get", &[]).await.unwrap_err().is_expired());
         assert_eq!(c.token(), "old");
     }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+#[ignore = "Rotates the active Wavely session. Close the client and opt in first."]
+async fn verify_live_rotation() {
+    assert!(std::env::var("WAVELY_TEST_ROTATION").as_deref() == Ok("1"));
+    let store = crate::accounts::AccountStore::load();
+    let account = store
+        .active()
+        .filter(|a| a.has_session && !a.needs_reauth)
+        .unwrap();
+    let id = account.id;
+    let original = crate::accounts::read_secret(id).unwrap();
+    assert!(!original.exchange_token.is_empty());
+    let client = VkClient::new(original.access_token.clone(), store.device_id.clone())
+        .with_session(id, original.exchange_token, original.expires_at);
+    let response = client.renew(&original.access_token).await;
+    if let Err(e) = response {
+        panic!("VK did not rotate: {}", e.user_message());
+    }
+    let saved = crate::accounts::read_secret(id).unwrap();
+    assert!(saved.access_token == client.token());
+    assert!(!saved.exchange_token.is_empty());
+    let reloaded = VkClient::new(saved.access_token.clone(), store.device_id);
+    let user = reloaded
+        .call("users.get", &[])
+        .await
+        .map_err(|e| e.user_message())
+        .unwrap();
+    assert!(super::val_i64(&user[0], "id") == Some(id));
+    println!(
+        "Restored account verified, rotated={}, remaining={}s",
+        saved.access_token != original.access_token,
+        saved
+            .expires_at
+            .saturating_sub(crate::accounts::now_ts())
+            .max(0)
+    );
 }

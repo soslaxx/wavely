@@ -103,6 +103,8 @@ pub(super) struct RealHomeBlock {
 }
 #[derive(Default)]
 struct LibrarySync {
+    linked: Option<(usize, u64, usize)>,
+    history_checked: bool,
     order: Vec<usize>,
     seen: BTreeSet<usize>,
     pending: HashMap<usize, bool>,
@@ -1199,6 +1201,20 @@ impl App {
                         self.s
                             .replace_library(std::mem::take(&mut self.library_sync.order));
                         self.library_sync.seen.clear();
+                        self.library_sync.linked = None;
+                        if !self.library_sync.history_checked {
+                            self.library_sync.history_checked = true;
+                            let keys = self
+                                .s
+                                .history
+                                .iter()
+                                .take(100)
+                                .filter_map(|&id| self.cat.tracks.get(id)?.source.as_ref())
+                                .filter(|s| s.owner_id != 0 && s.recording.is_empty())
+                                .map(|s| s.key.clone())
+                                .collect();
+                            self.backend.upgrade_history(keys);
+                        }
                     } else {
                         let mut merged = self.library_sync.order.clone();
                         merged.extend(
@@ -1549,6 +1565,7 @@ impl App {
                     if generation != gen_id || account_id != self.active_account_id() {
                         continue;
                     }
+                    self.library_sync.linked = None;
                     let Some(added) = self.library_sync.pending.remove(&id) else {
                         continue;
                     };
@@ -1693,6 +1710,24 @@ impl App {
                     self.catalog_dirty = true;
                     self.filters.dirty = true;
                 }
+                BackendEvent::Recording {
+                    generation,
+                    key,
+                    recording,
+                } => {
+                    // Upgrade records in the 0.4.0 playback cache without
+                    // issuing a separate metadata request for every entry.
+                    if generation == gen_id
+                        && let Some(&id) = self.cat.by_key.get(&key)
+                        && let Some(src) =
+                            self.cat.tracks.get_mut(id).and_then(|t| t.source.as_mut())
+                        && src.recording != recording
+                    {
+                        src.recording = recording;
+                        self.cat.recording_revision += 1;
+                        self.catalog_dirty = true;
+                    }
+                }
                 BackendEvent::StreamResolved {
                     generation,
                     track_id,
@@ -1710,7 +1745,7 @@ impl App {
         }
     }
 
-    fn poll_login(&mut self, c: &Context) {
+    fn poll_login(&mut self, c: &Context, frame: &eframe::Frame) {
         let Some(login) = self.login.as_mut() else {
             return;
         };
@@ -1729,7 +1764,7 @@ impl App {
                 let r = ui.max_rect();
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let mut v = child(ui, r, "login-screen");
-                cancel = login.ui(&mut v, backend, now, allow_cancel, self.shader);
+                cancel = login.ui(&mut v, backend, now, allow_cancel, self.shader, frame);
             });
         if cancel {
             self.login = None;
@@ -1961,6 +1996,10 @@ impl App {
                 ))
             }
             self.filters.dirty = true;
+            return;
+        }
+        if self.s.duplicate_likes.contains(&id) {
+            self.notify("Есть несколько копий. Выберите нужную в разделе «Мои треки»");
             return;
         }
         let id = self.s.library_id(id);
@@ -2475,10 +2514,14 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, c: &Context, frame: &mut eframe::Frame) {
         self.now = c.input(|i| i.time);
+        if c.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::D)) {
+            self.export_log();
+        }
+        self.poll_files(c);
         if self.login.is_some() {
             self.bulk = Default::default();
             self.discord.stop();
-            self.poll_login(c);
+            self.poll_login(c, frame);
             if self.login.is_some() {
                 return;
             }
@@ -2487,8 +2530,18 @@ impl eframe::App for App {
         self.poll_titles();
         self.poll_library();
         self.poll_backend(c);
+        if self.real && self.library_sync.pending.is_empty() {
+            let state = (
+                self.cat.tracks.len(),
+                self.cat.recording_revision,
+                self.s.library.len(),
+            );
+            if self.library_sync.linked != Some(state) {
+                self.s.link_recordings(&self.cat);
+                self.library_sync.linked = Some(state);
+            }
+        }
         self.update_state(c);
-        self.poll_files(c);
         if self.real
             && self.streaming_mix()
             && self.s.play.playing
@@ -2513,7 +2566,7 @@ impl eframe::App for App {
                 let mut screen = login::LoginUi::new(false, "review");
                 u.disable();
                 u.set_opacity(1.);
-                screen.ui(u, &self.backend, self.now, false, self.shader);
+                screen.ui(u, &self.backend, self.now, false, self.shader, frame);
             });
             return;
         }

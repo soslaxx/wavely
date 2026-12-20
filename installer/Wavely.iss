@@ -14,7 +14,7 @@
 [Setup]
 AppId=Wavely
 AppName=Wavely
-AppVersion=0.4.0
+AppVersion=0.4.2
 AppPublisher=soslaxx
 AppPublisherURL=https://github.com/soslaxx/wavely
 AppSupportURL=https://github.com/soslaxx/wavely/issues

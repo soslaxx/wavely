@@ -72,7 +72,11 @@ const GROUPS: [(&str, &str, &str); 19] = [
         "sun",
         "Уменьшение движения и доступность",
     ),
-    ("О приложении", "info", "Версия и компоненты клиента"),
+    (
+        "О приложении",
+        "info",
+        "Версия, диагностика и экспорт логов",
+    ),
 ];
 #[derive(Default)]
 pub(super) struct Center {
@@ -364,7 +368,8 @@ impl App {
                     let mut found = false;
                     let query = self.prefs.query.to_lowercase();
                     for (j, (name, ic, summary)) in GROUPS.iter().enumerate() {
-                        if format!("{name} {summary}")
+                        let aliases=if j==18 {"журнал логи логов отчет отчёт диагностика экспорт log export diagnostic"} else {""};
+                        if format!("{name} {summary} {aliases}")
                             .to_lowercase()
                             .contains(query.trim())
                         {
@@ -547,6 +552,8 @@ impl App {
                 if chip(u, b, "sliders-horizontal", "Эквалайзер", CARD, WHITE) {
                     self.dialog = Some(Dialog::Equalizer)
                 }
+                u.add_space(16.);
+                self.diagnostic_controls(u);
             }
             3 => self.themes(u),
             4 => {
@@ -956,7 +963,87 @@ impl App {
         }
         u.add_space(12.);
     }
-    fn about_wavely(&self, u: &mut Ui) {
+    pub(super) fn export_log(&mut self) {
+        if self.prefs.file.is_some() {
+            return;
+        }
+        let play = &self.s.play;
+        let report =
+            crate::diagnostics::report(self.backend.engine.status.state(), play.volume, play.muted);
+        self.file_task(Task::Diagnostics(report));
+    }
+
+    fn diagnostic_controls(&mut self, u: &mut Ui) {
+        let c = accent(u);
+        let width = u.available_width();
+        let narrow = width < 405.;
+        let card = block(u, if narrow { 180. } else { 146. });
+        fill(u, card, 14., CARD);
+        let x = card.left() + 18.;
+        let y = card.top();
+        let end = card.right() - 18.;
+        icon(u, x + 10., y + 26., 18., "audio-lines", c);
+        fit(
+            u,
+            rect(x + 29., y + 12., (end - x - 29.).max(0.), 28.),
+            "Диагностика воспроизведения",
+            16.,
+            true,
+            WHITE,
+        );
+        if width > 462. {
+            let b = rect(end - 112., y + 14., 112., 24.);
+            fill(u, b, 6., glass(15));
+            mid(
+                u,
+                b.center().x,
+                b.center().y,
+                "Ctrl + Shift + D",
+                12.,
+                true,
+                MUTED,
+            );
+        }
+        fit(
+            u,
+            rect(x, y + 43., end - x, 21.),
+            "Повторите сбой и сохраните лог до закрытия Wavely.",
+            13.,
+            false,
+            MUTED,
+        );
+        fit(
+            u,
+            rect(x, y + 64., end - x, 21.),
+            "Только технические события. Без названий треков и ключей входа.",
+            13.,
+            false,
+            MUTED,
+        );
+        let w = if narrow { end - x } else { 183. };
+        let primary = rect(x, y + 95., w, 36.);
+        if chip(
+            u,
+            primary,
+            "download",
+            "Экспорт лога",
+            c,
+            Color32::from_rgb(10, 12, 16),
+        ) {
+            self.export_log();
+        }
+        let clear = if narrow {
+            rect(x, y + 135., w, 34.)
+        } else {
+            rect(primary.right() + 10., primary.top(), 132., 36.)
+        };
+        if chip(u, clear, "trash-2", "Очистить", glass(14), WHITE) {
+            crate::diagnostics::clear();
+            self.notify("Журнал очищен");
+        }
+    }
+
+    fn about_wavely(&mut self, u: &mut Ui) {
         let c = accent(u);
         let banner = block(u, 112.);
         fill(u, banner, 16., CARD);
@@ -1006,6 +1093,8 @@ impl App {
             false,
             MUTED,
         );
+        u.add_space(19.);
+        self.diagnostic_controls(u);
         u.add_space(19.);
         heading(u, "Разработчик и проект");
         let links = [
@@ -1650,6 +1739,7 @@ enum Load {
     Image(String, ColorImage),
 }
 enum Task {
+    Diagnostics(String),
     Lyrics(usize),
     Import,
     Export(Bundle),
@@ -1659,6 +1749,21 @@ impl Task {
     fn run(self) -> Result<Load, String> {
         let json = || rfd::FileDialog::new().add_filter("Wavely", &["json"]);
         match self {
+            Task::Diagnostics(report) => {
+                let name = format!(
+                    "Wavely-{}-{}.txt",
+                    env!("CARGO_PKG_VERSION"),
+                    crate::accounts::now_ts()
+                );
+                let path = rfd::FileDialog::new()
+                    .set_title("Сохранить журнал Wavely")
+                    .add_filter("Текстовый файл", &["txt"])
+                    .set_file_name(name)
+                    .save_file()
+                    .ok_or_else(String::new)?;
+                std::fs::write(path, report).map_err(|_| "Не удалось сохранить журнал")?;
+                Ok(Load::Done)
+            }
             Task::Lyrics(id) => {
                 let p = rfd::FileDialog::new()
                     .add_filter("Текст песни", &["txt", "lrc", "ttml", "xml", "json"])

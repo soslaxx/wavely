@@ -239,6 +239,15 @@ pub fn tr<'a>(u: &Ui, text: &'a str) -> &'a str {
         "Сборники" => "Compilations",
         "Похожие исполнители" => "Similar artists",
         "Об артисте" => "About artist",
+        "Диагностика воспроизведения" => "Playback diagnostics",
+        "Повторите сбой и сохраните лог до закрытия Wavely." => {
+            "Reproduce the issue and save the log before closing Wavely."
+        }
+        "Только технические события. Без названий треков и ключей входа." => {
+            "Technical events only. No track titles or sign-in keys."
+        }
+        "Экспорт лога" => "Export log",
+        "Журнал очищен" => "Log cleared",
         _ => text,
     }
 }

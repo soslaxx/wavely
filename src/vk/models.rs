@@ -122,6 +122,8 @@ impl VkProfile {
 /// A VK audio record together with everything playback and UI need.
 #[derive(Clone, Debug, Default)]
 pub struct VkAudio {
+    /// Recording identity survives VK copying an audio into a personal library.
+    pub recording: String,
     pub id: i64,
     pub owner_id: i64,
     pub title: String,
@@ -144,6 +146,14 @@ pub struct VkAudio {
 }
 
 impl VkAudio {
+    pub fn matches_copy(&self, other: &Self) -> bool {
+        if !self.recording.is_empty() && !other.recording.is_empty() {
+            return self.recording == other.recording;
+        }
+        // Only used alongside the exact owner + id returned by audio.add.
+        self.title == other.title && self.duration == other.duration && self.artist == other.artist
+    }
+
     pub fn key(&self) -> String {
         format!("{}_{}", self.owner_id, self.id)
     }
@@ -193,7 +203,16 @@ impl VkAudio {
             }
         }
         let date = val_i64(v, "date");
+        let recording = ["track_id", "release_audio_id", "file_id"]
+            .into_iter()
+            .find_map(|key| {
+                let value = val_str(v, key);
+                (!value.is_empty() && value != "0" && value != "-1")
+                    .then(|| format!("{key}:{value}"))
+            })
+            .unwrap_or_default();
         Some(Self {
+            recording,
             id,
             owner_id,
             title: {

@@ -90,6 +90,8 @@ pub struct AccountSecret {
     pub exchange_token: String,
     #[serde(default)]
     pub saved_at: i64,
+    #[serde(default)]
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

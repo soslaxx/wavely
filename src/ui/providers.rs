@@ -225,7 +225,7 @@ async fn lookup(
     has_plain: bool,
 ) -> Option<(usize, String)> {
     let client = Client::builder()
-        .user_agent("Wavely/0.4.0")
+        .user_agent(concat!("Wavely/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(6))
         .build()
         .ok()?;

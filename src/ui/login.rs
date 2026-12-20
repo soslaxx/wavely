@@ -87,7 +87,10 @@ enum LoginEvent {
     },
 }
 
+mod verification;
 pub struct LoginUi {
+    challenges: Receiver<crate::vk::auth::Challenge>,
+    verification: Option<verification::Dialog>,
     pub adding: bool,
     step: Step,
     error: Option<String>,
@@ -121,7 +124,10 @@ pub struct LoginUi {
 impl LoginUi {
     pub fn new(adding: bool, device_id: &str) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (verify, challenges) = std::sync::mpsc::channel();
         Self {
+            challenges,
+            verification: None,
             adding,
             step: Step::Choice,
             error: None,
@@ -143,7 +149,7 @@ impl LoginUi {
             qr_active: Arc::new(AtomicU64::new(0)),
             poll_started_for: 0,
             ctx: Arc::new(AuthCtx {
-                auth: AuthApi::new(device_id),
+                auth: AuthApi::new(device_id).interactive(verify),
                 anon: Arc::new(Mutex::new(None)),
             }),
             tx,
@@ -242,12 +248,14 @@ impl LoginUi {
                     Ok(QrPoll::Confirmed {
                         super_app_token,
                         access_token,
+                        expires_in,
                         user_id,
                     }) => {
                         let result = async {
                             let mut bundle = if let Some(tok) = access_token {
                                 TokenBundle {
                                     access_token: tok,
+                                    expires_in,
                                     user_id,
                                     ..Default::default()
                                 }
@@ -777,6 +785,13 @@ impl LoginUi {
 
     pub fn poll(&mut self, backend: &Backend) {
         self.handle_events(backend);
+        if self.verification.is_none()
+            && let Ok(challenge) = self.challenges.try_recv()
+            && self.busy
+            && !challenge.answer.is_closed()
+        {
+            self.verification = Some(verification::Dialog::new(challenge));
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1011,6 +1026,7 @@ impl LoginUi {
         now: f64,
         allow_cancel: bool,
         shader: crate::effects::Shader,
+        frame: &eframe::Frame,
     ) -> bool {
         let r = ui.max_rect();
         let window = r;
@@ -1040,6 +1056,19 @@ impl LoginUi {
             17.,
         ) {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close)
+        }
+        if let Some(mut dialog) = self.verification.take() {
+            match dialog.ui(ui, frame) {
+                verification::Outcome::Wait => self.verification = Some(dialog),
+                verification::Outcome::Done(value) => {
+                    let _ = dialog.challenge.answer.send(value);
+                }
+                verification::Outcome::Cancel => {}
+                verification::Outcome::Unavailable => {
+                    let _ = dialog.challenge.answer.send(String::new());
+                }
+            }
+            return false;
         }
         let mut scroller = child(
             ui,

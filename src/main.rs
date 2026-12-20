@@ -4,6 +4,7 @@ mod audio;
 mod backend;
 #[allow(dead_code)]
 mod config;
+mod diagnostics;
 mod discord;
 mod effects;
 mod images;
@@ -16,6 +17,7 @@ mod vk;
 use eframe::egui;
 fn main() -> eframe::Result {
     let demo = std::env::args().any(|a| a == "--review");
+    diagnostics::record(diagnostics::Event::Start);
     let state = if demo {
         storage::load_demo()
     } else {

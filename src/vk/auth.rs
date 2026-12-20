@@ -17,6 +17,7 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub struct AuthApi {
+    challenges: Option<std::sync::mpsc::Sender<Challenge>>,
     http: reqwest::Client,
     pub device_id: String,
 }
@@ -40,6 +41,7 @@ pub enum QrPoll {
     Confirmed {
         super_app_token: Option<String>,
         access_token: Option<String>,
+        expires_in: i64,
         user_id: Option<i64>,
     },
     Expired,
@@ -96,12 +98,72 @@ impl AuthApi {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
+            challenges: None,
             http,
             device_id: device_id.into(),
         }
     }
 
+    pub fn interactive(mut self, challenges: std::sync::mpsc::Sender<Challenge>) -> Self {
+        self.challenges = Some(challenges);
+        self
+    }
+
     async fn post_json(
+        &self,
+        url: &str,
+        form: &[(String, String)],
+        user_agent: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value, VkError> {
+        let mut reply = self.send_form(url, form, user_agent, extra_headers).await?;
+        // Each challenge belongs only to this request. Preserve the anonymous
+        // session, login step and form until the user completes or cancels it.
+        for _ in 0..3 {
+            let Some(challenge) = Captcha::parse(&reply)? else {
+                return Ok(reply);
+            };
+            let tx = self.challenges.as_ref().ok_or_else(|| {
+                VkError::AuthRequired("VK требует проверку. Откройте вход заново".into())
+            })?;
+            let (answer, rx) = tokio::sync::oneshot::channel();
+            tx.send(Challenge {
+                url: challenge.url.clone(),
+                web: challenge.web,
+                answer,
+            })
+            .map_err(|_| VkError::Cancelled)?;
+            let response = tokio::time::timeout(Duration::from_secs(240), rx)
+                .await
+                .map_err(|_| {
+                    VkError::AuthRequired("Время проверки истекло. Попробуйте ещё раз".into())
+                })?
+                .map_err(|_| VkError::Cancelled)?;
+            if response.is_empty() {
+                return Err(VkError::AuthRequired(
+                    "Не удалось открыть проверку VK. Проверьте WebView2 или войдите по QR-коду"
+                        .into(),
+                ));
+            }
+            let mut fields = form.to_vec();
+            challenge.append(&mut fields, response);
+            let mut headers = extra_headers.to_vec();
+            let cookie;
+            if challenge.web && !challenge.stlid.is_empty() {
+                cookie = format!("remixstlid={}", challenge.stlid);
+                headers.push(("Cookie", &cookie));
+            }
+            reply = self.send_form(url, &fields, user_agent, &headers).await?;
+        }
+        if Captcha::parse(&reply)?.is_some() {
+            return Err(VkError::AuthRequired(
+                "VK не принял проверку. Попробуйте позже или войдите по QR-коду".into(),
+            ));
+        }
+        Ok(reply)
+    }
+
+    async fn send_form(
         &self,
         url: &str,
         form: &[(String, String)],
@@ -266,6 +328,7 @@ impl AuthApi {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
                 user_id: val_i64(&v, "user_id"),
+                expires_in: val_i64(&v, "expires_in").unwrap_or_default(),
             },
             1 => QrPoll::WrongCode,
             4 => QrPoll::Expired,
@@ -359,7 +422,9 @@ impl AuthApi {
         }
         Ok(TokenBundle {
             access_token: token,
-            expires_in: val_i64(&v, "expires_in").unwrap_or(0),
+            expires_in: val_i64(&v, "expires_in")
+                .or_else(|| val_i64(&v["data"], "expires_in"))
+                .unwrap_or(0),
             user_id: None,
             refresh_token: None,
         })
@@ -656,5 +721,138 @@ mod tests {
         );
         let poll = api.check_auth_code(&anon, &code.auth_hash).await;
         assert!(matches!(poll, Ok(QrPoll::Waiting) | Ok(QrPoll::Scanned)));
+    }
+}
+
+/// A single, user-operated VK verification. No challenge state is persisted.
+pub struct Challenge {
+    pub url: String,
+    pub web: bool,
+    pub answer: tokio::sync::oneshot::Sender<String>,
+}
+
+pub fn verification_url(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port().is_none()
+            && u.host_str().is_some_and(|host| {
+                [
+                    "vk.ru",
+                    "vk.com",
+                    "vk.me",
+                    "vkid.ru",
+                    "vkuserphoto.ru",
+                    "userapi.com",
+                ]
+                .iter()
+                .any(|base| host == *base || host.ends_with(&format!(".{base}")))
+            })
+    })
+}
+struct Captcha {
+    sid: String,
+    url: String,
+    web: bool,
+    stlid: String,
+}
+impl Captcha {
+    fn parse(value: &Value) -> Result<Option<Self>, VkError> {
+        let Some(err) = value.get("error") else {
+            return Ok(None);
+        };
+        let body = if err.is_object() { err } else { value };
+        if val_i64(body, "error_code") != Some(14)
+            && !matches!(err.as_str(), Some("need_captcha" | "captcha_needed"))
+            && !val_str(body, "error_msg").eq_ignore_ascii_case("captcha needed")
+        {
+            return Ok(None);
+        }
+        let field = |key: &str| {
+            let result = val_str(body, key);
+            if result.is_empty() {
+                val_str(value, key)
+            } else {
+                result
+            }
+        };
+        let redirect = field("redirect_uri");
+        let web = !redirect.is_empty();
+        let url = if web { redirect } else { field("captcha_img") };
+        let sid = field("captcha_sid");
+        if !verification_url(&url) || (!web && sid.is_empty()) {
+            return Err(VkError::AuthRequired(
+                "VK запросил проверку без доступной страницы. Попробуйте вход по QR-коду".into(),
+            ));
+        }
+        let mut stlid = field("remixstlid");
+        if stlid.len() > 256
+            || !stlid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            stlid.clear();
+        }
+        Ok(Some(Self {
+            url,
+            sid,
+            web,
+            stlid,
+        }))
+    }
+    fn append(&self, form: &mut Vec<(String, String)>, response: String) {
+        form.retain(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "captcha_sid" | "captcha_key" | "confirm" | "remixstlid" | "success_token"
+            )
+        });
+        if !self.sid.is_empty() {
+            form.push(("captcha_sid".into(), self.sid.clone()));
+        }
+        form.push(("confirm".into(), "1".into()));
+        if self.web {
+            form.push(("success_token".into(), response));
+            if !self.stlid.is_empty() {
+                form.push(("remixstlid".into(), self.stlid.clone()));
+            }
+        } else {
+            form.push(("captcha_key".into(), response));
+        }
+    }
+}
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn picture_and_web_verification_preserve_session() {
+        let mut f = vec![("anonymous_token".into(), "test".into())];
+        let image=Captcha::parse(&json!({"error":"need_captcha","captcha_sid":123,"captcha_img":"https://api.vk.ru/captcha.php"})).unwrap().unwrap();
+        image.append(&mut f, "text".into());
+        assert!(f.contains(&("captcha_key".into(), "text".into())));
+        let web=Captcha::parse(&json!({"error":{"error_code":14,"captcha_sid":"a","redirect_uri":"https://id.vk.com/captcha","remixstlid":"sample"}})).unwrap().unwrap();
+        web.append(&mut f, "done".into());
+        assert!(f.contains(&("anonymous_token".into(), "test".into())));
+        assert!(f.contains(&("success_token".into(), "done".into())));
+        assert!(!f.iter().any(|(key, _)| key == "captcha_key"));
+        assert!(
+            Captcha::parse(&json!({"error":"need_validation"}))
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[test]
+    fn rejects_external_challenge_urls() {
+        for url in [
+            "http://vk.ru",
+            "https://vk.ru.invalid",
+            "https://evilvk.com",
+            "https://id.vk.ru@evil.org",
+            "javascript:alert(1)",
+        ] {
+            assert!(!verification_url(url));
+        }
     }
 }

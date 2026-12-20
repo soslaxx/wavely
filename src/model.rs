@@ -115,6 +115,8 @@ pub const NAV: [(Page, &str, &str); 11] = [
 ];
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TrackSource {
+    #[serde(default)]
+    pub recording: String,
     /// Stable VK audio key `owner_id_id` used for re-resolving stream URLs.
     pub key: String,
     pub owner_id: i64,
@@ -194,6 +196,8 @@ pub struct Playlist {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Catalog {
+    #[serde(skip)]
+    pub recording_revision: u64,
     pub tracks: Vec<Track>,
     pub artists: Vec<Artist>,
     pub albums: Vec<Album>,
@@ -414,6 +418,7 @@ impl Catalog {
             tracks,
             artists,
             albums,
+            recording_revision: 0,
             by_key: Default::default(),
             artist_by_key: Default::default(),
             album_by_key: Default::default(),
@@ -450,6 +455,7 @@ impl Catalog {
                 vk_owner_id: None,
                 year: None,
             }],
+            recording_revision: 0,
             by_key: Default::default(),
             artist_by_key: Default::default(),
             album_by_key: Default::default(),
@@ -554,6 +560,7 @@ impl Catalog {
             return None;
         }
         Some(crate::vk::VkAudio {
+            recording: src.recording.clone(),
             id: src.audio_id,
             owner_id: src.owner_id,
             title: track.title.clone(),
@@ -604,6 +611,7 @@ impl Catalog {
         let cover = self.art_for(images, a.cover_url.as_deref());
         if let Some(&id) = self.by_key.get(&key) {
             let source = Some(TrackSource {
+                recording: a.recording.clone(),
                 key: key.clone(),
                 owner_id: a.owner_id,
                 audio_id: a.id,
@@ -635,6 +643,10 @@ impl Catalog {
                 t.search = format!("{} {} {}", t.title, a.artist, a.album_title).to_lowercase();
             }
             if let Some(existing) = t.source.as_mut() {
+                if !a.recording.is_empty() && a.recording != existing.recording {
+                    existing.recording.clone_from(&a.recording);
+                    self.recording_revision += 1;
+                }
                 existing.url = source.as_ref().and_then(|s| s.url.clone());
                 existing.has_lyrics = a.has_lyrics;
                 if a.cover_url.is_some() {
@@ -709,6 +721,7 @@ impl Catalog {
         };
         let id = self.tracks.len();
         let source = TrackSource {
+            recording: a.recording.clone(),
             key: key.clone(),
             owner_id: a.owner_id,
             audio_id: a.id,
@@ -886,6 +899,8 @@ pub struct Saved {
     pub mix: MixPreferences,
     pub discord_enabled: bool,
     pub library_order: Vec<usize>,
+    #[serde(skip)]
+    pub duplicate_likes: BTreeSet<usize>,
     pub library_aliases: std::collections::BTreeMap<usize, usize>,
     pub library_dates: std::collections::BTreeMap<usize, i64>,
     pub vk_mix_options: Option<std::collections::BTreeMap<String, BTreeSet<String>>>,
@@ -919,6 +934,7 @@ impl Default for Saved {
             mix: MixPreferences::default(),
             discord_enabled: false,
             library_order: Vec::new(),
+            duplicate_likes: Default::default(),
             library_aliases: Default::default(),
             library_dates: Default::default(),
             vk_mix_options: None,
@@ -973,6 +989,49 @@ impl Default for Saved {
     }
 }
 impl Saved {
+    /// Recover links lost by older versions and resolve new search / mix rows.
+    /// Never pick an arbitrary copy for deletion if several are saved.
+    pub fn link_recordings(&mut self, cat: &Catalog) {
+        self.duplicate_likes.clear();
+        let mut saved = std::collections::HashMap::with_capacity(self.library.len());
+        for &id in &self.library {
+            if let Some(src) = cat.tracks.get(id).and_then(|t| t.source.as_ref())
+                && !src.recording.is_empty()
+            {
+                saved
+                    .entry(src.recording.as_str())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(id));
+            }
+        }
+        self.library_aliases.retain(|from, to| {
+            if self.library.contains(from) || !self.library.contains(to) {
+                return false;
+            }
+            let key = |i: usize| {
+                cat.tracks
+                    .get(i)
+                    .and_then(|t| t.source.as_ref())
+                    .map(|s| s.recording.as_str())
+                    .unwrap_or_default()
+            };
+            key(*from).is_empty() || key(*to).is_empty() || key(*from) == key(*to)
+        });
+        for (i, t) in cat.tracks.iter().enumerate() {
+            if let Some(src) = &t.source
+                && let Some(&target) = saved.get(src.recording.as_str())
+                && !self.library.contains(&i)
+            {
+                if let Some(copy) = target {
+                    self.library_aliases.insert(i, copy);
+                } else {
+                    self.library_aliases.remove(&i);
+                    self.duplicate_likes.insert(i);
+                }
+            }
+        }
+    }
+
     pub fn library_id(&self, id: usize) -> usize {
         self.library_aliases
             .get(&id)
@@ -981,7 +1040,7 @@ impl Saved {
             .unwrap_or(id)
     }
     pub fn liked(&self, id: usize) -> bool {
-        self.library.contains(&self.library_id(id))
+        self.duplicate_likes.contains(&id) || self.library.contains(&self.library_id(id))
     }
     pub fn ordered_library(&self) -> Vec<usize> {
         if self.library_order.is_empty() {
@@ -1195,4 +1254,43 @@ fn confirmed_likes_keep_click_order_and_dates() {
     s.replace_library(vec![90, 2]);
     assert_eq!(s.liked_date(1), None);
     assert!(!s.liked(1));
+}
+
+#[test]
+fn links_saved_copies_by_vk_recording_after_sync() {
+    let mut catalog = Catalog::empty();
+    for (i, recording) in ["track_id:a", "track_id:a", "track_id:b", "", "track_id:a"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut track = catalog.tracks[0].clone();
+        track.source = Some(TrackSource {
+            recording: recording.into(),
+            audio_id: i as i64 + 1,
+            ..Default::default()
+        });
+        catalog.tracks.push(track);
+    }
+    let mut s = Saved::empty();
+    s.replace_library(vec![2]);
+    s.link_recordings(&catalog);
+    assert_eq!(s.library_id(1), 2);
+    assert!(s.liked(1) && s.liked(5));
+    assert!(!s.liked(3) && !s.liked(4));
+    let mut s: Saved = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    s.replace_library(vec![5]);
+    s.link_recordings(&catalog);
+    assert_eq!(s.library_id(1), 5);
+    s.replace_library(vec![]);
+    s.link_recordings(&catalog);
+    assert!(!s.liked(1));
+    s.replace_library(vec![2, 5]);
+    s.link_recordings(&catalog);
+    assert_eq!(s.library_id(1), 1);
+    assert!(s.liked(1) && s.duplicate_likes.contains(&1));
+    assert!(!s.duplicate_likes.contains(&2));
+    s.replace_library(vec![5]);
+    s.link_recordings(&catalog);
+    assert!(s.liked(1) && !s.duplicate_likes.contains(&1));
+    assert_eq!(s.library_id(1), 5);
 }
