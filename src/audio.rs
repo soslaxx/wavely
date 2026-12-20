@@ -690,6 +690,11 @@ mod platform {
                 }
                 Event::Tick => {
                     let Some(c) = ctx.as_mut() else { continue };
+                    // Setting the volume creates a MediaPlayer before any Load.
+                    // Polling an empty or stopped session would turn Idle into Paused.
+                    if status.state() == EngineState::Idle {
+                        continue;
+                    }
                     // The Windows session can still describe the previous source
                     // or report None after failure. Only a new load can retry it.
                     if matches!(status.state(), EngineState::Resolving | EngineState::Error) {
@@ -828,6 +833,19 @@ fn engine_thread(_rx: mpsc::Receiver<AudioCmd>, status: Arc<AudioStatus>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn idle_player_stays_idle_after_volume_change() {
+        let engine = NativeAudioEngine::start();
+        engine.set_volume(0.08);
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert_eq!(engine.status.state(), EngineState::Idle);
+        engine.stop();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(engine.status.state(), EngineState::Idle);
+        engine.dispose();
+    }
 
     #[test]
     #[ignore]

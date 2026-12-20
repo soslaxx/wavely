@@ -1474,6 +1474,18 @@ impl Backend {
     }
 
     pub fn toggle_play(&mut self, play: &mut PlaybackState, cat: &Catalog) {
+        let id = play.id();
+        if id == 0 {
+            diagnostics::audio(self.load_gen, "empty_queue");
+            return;
+        }
+        // A restored queue or the first library page selects a track before
+        // Windows has a source. Play() alone cannot start that track.
+        if self.loaded_track != Some(id) {
+            diagnostics::audio(self.load_gen + 1, "load_from_queue");
+            self.load_current(id, cat);
+            return;
+        }
         let state = self.engine.status.state();
         match state {
             EngineState::Playing => {
@@ -1771,6 +1783,29 @@ fn live_catalog_summary() {
             .iter()
             .any(|a| a.name.to_lowercase().contains("швец"))
     );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn first_play_loads_preselected_track() {
+    // No network or active VK session. Reaching no_session proves the first
+    // click requested a stream instead of resuming an empty MediaPlayer.
+    let mut b = Backend::new(false);
+    let mut cat = Catalog::empty();
+    let mut track = cat.tracks[0].clone();
+    track.source = Some(TrackSource::default());
+    cat.tracks.push(track);
+    let mut play = PlaybackState::empty();
+    b.toggle_play(&mut play, &cat);
+    assert_eq!(b.load_gen, 0);
+    play.queue.ids = vec![1];
+    b.engine.status.set_state(EngineState::Paused);
+    b.toggle_play(&mut play, &cat);
+    assert_eq!(b.loaded_track, Some(1));
+    assert_eq!(b.load_gen, 1);
+    assert_eq!(b.engine.status.state(), EngineState::Error);
+    b.engine.dispose();
 }
 
 #[cfg(test)]
