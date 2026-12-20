@@ -981,6 +981,39 @@ enum RealHomeItem {
     Link(usize),
 }
 
+// Quick-access URLs vary by account and may include a private album key.
+// Match the catalog action before the generic VK album / web handlers.
+fn library_shortcut(title: &str, destination: &str) -> Option<Page> {
+    if !destination.is_empty() && !crate::vk::vk_url(destination) {
+        return None;
+    }
+    match title.trim().to_lowercase().as_str() {
+        "мои треки" | "my tracks" | "my songs" => Some(Page::Tracks),
+        "недавнее" | "недавно слушали" | "recent" | "recently played" => {
+            Some(Page::History)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn catalog_shortcuts_stay_in_wavely() {
+    assert_eq!(
+        library_shortcut("Мои треки", "https://vk.ru/music?section=mine"),
+        Some(Page::Tracks)
+    );
+    assert_eq!(
+        library_shortcut(" Недавнее ", "https://vk.com/music/album/-1_2"),
+        Some(Page::History)
+    );
+    assert_eq!(library_shortcut("Recently played", ""), Some(Page::History));
+    assert_eq!(library_shortcut("Мои треки", "friend:1"), None);
+    assert_eq!(
+        library_shortcut("Другой альбом", "https://vk.ru/music/album/-1_2"),
+        None
+    );
+}
+
 fn real_block_title(
     rb: &super::RealHomeBlock,
     has_tracks: bool,
@@ -1408,10 +1441,15 @@ impl App {
                                 let artist = crate::vk::artist_link(&l.destination);
                                 let album = crate::vk::album_link(&l.destination);
                                 let web = crate::vk::vk_url(&l.destination);
+                                let local = library_shortcut(&l.title, &l.destination);
                                 fit(
                                     v,
                                     rect(card.left(), cover.bottom() + 29., card_w, 20.),
-                                    if l.subtitle.is_empty() {
+                                    if local == Some(Page::Tracks) {
+                                        "Моя музыка"
+                                    } else if local == Some(Page::History) {
+                                        "История прослушивания"
+                                    } else if l.subtitle.is_empty() {
                                         if artist.is_some() {
                                             "Артист"
                                         } else if album.is_some() {
@@ -1428,7 +1466,9 @@ impl App {
                                     false,
                                     MUTED,
                                 );
-                                if a.vk_tip(if artist.is_some() {
+                                if a.vk_tip(if local.is_some() {
+                                    "Открыть в Wavely"
+                                } else if artist.is_some() {
                                     "Открыть артиста"
                                 } else if album.is_some() {
                                     "Открыть альбом"
@@ -1441,7 +1481,9 @@ impl App {
                                 })
                                 .clicked()
                                 {
-                                    if let Some(slug) = artist {
+                                    if let Some(page) = local {
+                                        self.go(page);
+                                    } else if let Some(slug) = artist {
                                         self.open_artist_link(
                                             slug,
                                             l.title.clone(),

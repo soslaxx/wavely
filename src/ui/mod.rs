@@ -2514,6 +2514,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, c: &Context, frame: &mut eframe::Frame) {
         self.now = c.input(|i| i.time);
+        crate::diagnostics::set_enabled(self.s.settings.playback_log);
         if c.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::D)) {
             self.export_log();
         }

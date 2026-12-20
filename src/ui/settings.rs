@@ -964,6 +964,10 @@ impl App {
         u.add_space(12.);
     }
     pub(super) fn export_log(&mut self) {
+        if !self.s.settings.playback_log {
+            self.notify("Включите запись лога в настройках воспроизведения");
+            return;
+        }
         if self.prefs.file.is_some() {
             return;
         }
@@ -977,22 +981,73 @@ impl App {
         let c = accent(u);
         let width = u.available_width();
         let narrow = width < 405.;
-        let card = block(u, if narrow { 180. } else { 146. });
+        let enabled = self.s.settings.playback_log;
+        let card = block(
+            u,
+            if !enabled {
+                94.
+            } else if narrow {
+                180.
+            } else {
+                146.
+            },
+        );
         fill(u, card, 14., CARD);
         let x = card.left() + 18.;
         let y = card.top();
         let end = card.right() - 18.;
         icon(u, x + 10., y + 26., 18., "audio-lines", c);
+        let tr = super::locale::tr;
         fit(
             u,
-            rect(x + 29., y + 12., (end - x - 29.).max(0.), 28.),
-            "Диагностика воспроизведения",
+            rect(x + 29., y + 12., (end - x - 90.).max(0.), 28.),
+            tr(u, "Запись лога воспроизведения"),
             16.,
             true,
             WHITE,
         );
-        if width > 462. {
-            let b = rect(end - 112., y + 14., 112., 24.);
+        toggle(
+            u,
+            rect(end - 44., y + 10., 44., 32.),
+            &mut self.s.settings.playback_log,
+        );
+        if enabled != self.s.settings.playback_log {
+            crate::diagnostics::set_enabled(self.s.settings.playback_log);
+            u.ctx().request_repaint();
+            return;
+        }
+        let (first, second) = if enabled {
+            (
+                "Повторите сбой и сохраните лог до закрытия Wavely.",
+                "При выключении записи журнал очистится.",
+            )
+        } else {
+            (
+                "Включите перед повторением ошибки.",
+                "Журнал хранится в памяти и не отправляется автоматически.",
+            )
+        };
+        fit(
+            u,
+            rect(x, y + 43., end - x, 21.),
+            tr(u, first),
+            13.,
+            false,
+            MUTED,
+        );
+        fit(
+            u,
+            rect(x, y + 64., end - x, 21.),
+            tr(u, second),
+            13.,
+            false,
+            MUTED,
+        );
+        if !enabled {
+            return;
+        }
+        if width > 530. {
+            let b = rect(end - 174., y + 14., 112., 24.);
             fill(u, b, 6., glass(15));
             mid(
                 u,
@@ -1004,22 +1059,6 @@ impl App {
                 MUTED,
             );
         }
-        fit(
-            u,
-            rect(x, y + 43., end - x, 21.),
-            "Повторите сбой и сохраните лог до закрытия Wavely.",
-            13.,
-            false,
-            MUTED,
-        );
-        fit(
-            u,
-            rect(x, y + 64., end - x, 21.),
-            "Только технические события. Без названий треков и ключей входа.",
-            13.,
-            false,
-            MUTED,
-        );
         let w = if narrow { end - x } else { 183. };
         let primary = rect(x, y + 95., w, 36.);
         if chip(

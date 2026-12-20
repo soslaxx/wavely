@@ -17,12 +17,12 @@ mod vk;
 use eframe::egui;
 fn main() -> eframe::Result {
     let demo = std::env::args().any(|a| a == "--review");
-    diagnostics::record(diagnostics::Event::Start);
     let state = if demo {
         storage::load_demo()
     } else {
         storage::load_initial()
     };
+    diagnostics::set_enabled(state.settings.playback_log);
     let size = if state.settings.remember {
         state.settings.size
     } else {

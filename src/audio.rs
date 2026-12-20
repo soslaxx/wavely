@@ -73,11 +73,16 @@ pub struct TrackMeta {
     pub duration_ms: i64,
 }
 
+pub enum AudioSource {
+    Uri(String),
+    Mp3(Vec<u8>),
+}
+
 enum AudioCmd {
     Load {
         generation: u64,
         track_id: usize,
-        url: String,
+        source: AudioSource,
         meta: TrackMeta,
     },
     Play,
@@ -193,6 +198,10 @@ impl NativeAudioEngine {
     }
 
     pub fn load(&self, generation: u64, track_id: usize, url: String, meta: TrackMeta) {
+        self.open(generation, track_id, AudioSource::Uri(url), meta);
+    }
+
+    pub fn open(&self, generation: u64, track_id: usize, source: AudioSource, meta: TrackMeta) {
         self.status.generation.store(generation, Ordering::Release);
         self.status.set_state(EngineState::Loading);
         self.status
@@ -208,7 +217,7 @@ impl NativeAudioEngine {
         let _ = self.tx.send(AudioCmd::Load {
             generation,
             track_id,
-            url,
+            source,
             meta,
         });
     }
@@ -513,6 +522,7 @@ mod platform {
             diagnostics::windows_error(0, "winrt_init", -1, e.code().0);
         }
         let mut opening_since = None;
+        let mut opening_warned = false;
         let mut awaiting_progress = false;
         let mut ctx: Option<PlayerCtx> = None;
         let mut desired_playing = false;
@@ -580,13 +590,14 @@ mod platform {
                         AudioCmd::Load {
                             generation,
                             track_id,
-                            url,
+                            source,
                             meta,
                         } => {
                             let _ = c.player.Pause();
                             c.load_generation = generation;
                             diagnostics::audio(generation, "open_requested");
                             opening_since = Some(std::time::Instant::now());
+                            opening_warned = false;
                             awaiting_progress = true;
                             c.awaiting_open = true;
                             c.seek_target = None;
@@ -605,9 +616,30 @@ mod platform {
                             update_smtc_meta(c, &meta);
                             let mut stage = "uri";
                             let result = (|| -> windows::core::Result<()> {
-                                let uri = Uri::CreateUri(&HSTRING::from(url.as_str()))?;
-                                stage = "create_source";
-                                let source = MediaSource::CreateFromUri(&uri)?;
+                                let source = match source {
+                                    AudioSource::Uri(url) => {
+                                        let uri = Uri::CreateUri(&HSTRING::from(url.as_str()))?;
+                                        stage = "create_source";
+                                        MediaSource::CreateFromUri(&uri)?
+                                    }
+                                    AudioSource::Mp3(bytes) => {
+                                        use windows::Storage::Streams::{
+                                            DataWriter, InMemoryRandomAccessStream,
+                                        };
+                                        stage = "memory_write";
+                                        let stream = InMemoryRandomAccessStream::new()?;
+                                        let writer = DataWriter::new()?;
+                                        writer.WriteBytes(&bytes)?;
+                                        drop(bytes);
+                                        stream.WriteAsync(&writer.DetachBuffer()?)?.get()?;
+                                        stream.Seek(0)?;
+                                        stage = "memory_source";
+                                        MediaSource::CreateFromStream(
+                                            &stream,
+                                            &HSTRING::from("audio/mpeg"),
+                                        )?
+                                    }
+                                };
                                 stage = "create_item";
                                 let item = MediaPlaybackItem::Create(&source)?;
                                 stage = "set_source";
@@ -733,9 +765,22 @@ mod platform {
                                 }
                             }
                         } else {
-                            if opening_since.is_some_and(|t| t.elapsed().as_secs() >= 12) {
+                            if opening_since.is_some_and(|t| t.elapsed().as_secs() >= 30) {
+                                diagnostics::audio(c.load_generation, "open_timeout");
+                                c.awaiting_open = false;
+                                let _ = c.player.Pause();
+                                if let Ok(mut slot) = status.error.lock() {
+                                    *slot = Some(
+                                        "Истекло время загрузки трека. Повторите попытку".into(),
+                                    );
+                                }
+                                status.set_state(EngineState::Error);
+                                status.failed_seq.fetch_add(1, Ordering::Release);
+                            } else if opening_since.is_some_and(|t| t.elapsed().as_secs() >= 12)
+                                && !opening_warned
+                            {
                                 diagnostics::audio(c.load_generation, "opening_over_12s");
-                                opening_since = None;
+                                opening_warned = true;
                             }
                             continue;
                         }

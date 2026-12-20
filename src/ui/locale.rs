@@ -246,6 +246,19 @@ pub fn tr<'a>(u: &Ui, text: &'a str) -> &'a str {
         "Только технические события. Без названий треков и ключей входа." => {
             "Technical events only. No track titles or sign-in keys."
         }
+        "Запись лога воспроизведения" => "Playback logging",
+        "Включите перед повторением ошибки." => {
+            "Enable before reproducing the issue."
+        }
+        "При выключении записи журнал очистится." => {
+            "Turning logging off clears the log."
+        }
+        "Журнал хранится в памяти и не отправляется автоматически." => {
+            "Logs stay in memory and are never sent automatically."
+        }
+        "Включите запись лога в настройках воспроизведения" => {
+            "Enable logging in Playback settings"
+        }
         "Экспорт лога" => "Export log",
         "Журнал очищен" => "Log cleared",
         _ => text,

@@ -9,6 +9,8 @@ use std::{
 };
 
 const LIMIT: usize = 512;
+use std::sync::atomic::{AtomicBool, Ordering};
+static ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG: LazyLock<Mutex<Log>> = LazyLock::new(|| Mutex::new(Log::new()));
 
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +23,12 @@ pub enum Event {
         vk: i64,
         result: &'static str,
         ms: u128,
+    },
+    MediaHttp {
+        play: u64,
+        http: u16,
+        bytes: usize,
+        result: &'static str,
     },
     Library {
         offset: usize,
@@ -51,7 +59,7 @@ pub enum Event {
 impl Event {
     fn line(self) -> String {
         match self {
-            Self::Start => "app started".into(),
+            Self::Start => "logging enabled".into(),
             Self::Api {
                 method,
                 attempt,
@@ -62,6 +70,12 @@ impl Event {
             } => format!(
                 "api {method} attempt={attempt} http={http} vk={vk} {result} duration={ms}ms"
             ),
+            Self::MediaHttp {
+                play,
+                http,
+                bytes,
+                result,
+            } => format!("play#{play} media_http={http} bytes={bytes} {result}"),
             Self::Library {
                 offset,
                 received,
@@ -132,8 +146,25 @@ impl Log {
         out
     }
 }
+pub fn set_enabled(enabled: bool) {
+    if ENABLED.load(Ordering::Acquire) == enabled {
+        return;
+    }
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    *log = Log::new();
+    if enabled {
+        log.push(Event::Start);
+    }
+    ENABLED.store(enabled, Ordering::Release);
+}
+
 pub fn record(event: Event) {
-    LOG.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    if ENABLED.load(Ordering::Acquire) {
+        let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if ENABLED.load(Ordering::Acquire) {
+            log.push(event);
+        }
+    }
 }
 pub fn clear() {
     *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Log::new();
@@ -245,6 +276,20 @@ mod tests {
         assert_eq!(method("private-method"), "other");
     }
     #[test]
+    fn logging_is_opt_in_and_disabling_discards_history() {
+        assert!(!crate::model::AppSettings::default().playback_log);
+        let sample = || report(EngineState::Idle, 0., false);
+        audio(91, "disabled");
+        assert!(!sample().contains("play#91"));
+        set_enabled(true);
+        audio(92, "enabled");
+        assert!(sample().contains("play#92"));
+        set_enabled(false);
+        audio(93, "disabled");
+        assert!(sample().contains("| 0 events |"));
+    }
+
+    #[test]
     fn bounded_buffer_keeps_most_recent_events() {
         let mut log = Log::new();
         for n in 0..LIMIT + 3 {
@@ -262,6 +307,7 @@ mod tests {
     #[test]
     #[ignore = "requires Windows Media Player"]
     fn verify_native_failure_log() {
+        set_enabled(true);
         use crate::audio::{NativeAudioEngine, TrackMeta};
         let engine = NativeAudioEngine::start();
         let file = std::env::temp_dir().join(format!(

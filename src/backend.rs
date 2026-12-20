@@ -155,7 +155,96 @@ pub enum PlaybackTick {
     Failed(String),
 }
 
+struct Mp3Retry {
+    client: reqwest::Client,
+    started: std::time::Instant,
+    url: String,
+    meta: TrackMeta,
+    opened: u64,
+    task: Option<tokio::task::JoinHandle<()>>,
+    result: Option<Receiver<Option<Vec<u8>>>>,
+}
+
+impl Drop for Mp3Retry {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn fetch_mp3(client: reqwest::Client, url: String, play: u64) -> Option<Vec<u8>> {
+    const LIMIT: usize = 48 * 1024 * 1024;
+    let log = |http, bytes, result| {
+        diagnostics::record(Diagnostic::MediaHttp {
+            play,
+            http,
+            bytes,
+            result,
+        })
+    };
+    let mut response = match client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, crate::vk::USER_AGENT)
+        .timeout(std::time::Duration::from_secs(22))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            log(
+                0,
+                0,
+                if e.is_timeout() {
+                    "timeout"
+                } else if e.is_connect() {
+                    "connect_failed"
+                } else {
+                    "request_failed"
+                },
+            );
+            return None;
+        }
+    };
+    let code = response.status().as_u16();
+    if code != 200 {
+        log(code, 0, "unexpected_status");
+        return None;
+    }
+    log(code, 0, "headers_received");
+    let mut data = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= LIMIT - data.len() => data.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Ok(Some(_)) => {
+                log(code, data.len(), "too_large");
+                return None;
+            }
+            Err(e) => {
+                log(
+                    code,
+                    data.len(),
+                    if e.is_timeout() {
+                        "body_timeout"
+                    } else {
+                        "body_failed"
+                    },
+                );
+                return None;
+            }
+        }
+    }
+    if !data.starts_with(b"ID3") && !matches!(data.as_slice(), [0xff,b,..] if b & 0xe0 == 0xe0) {
+        log(code, data.len(), "invalid_mp3");
+        return None;
+    }
+    log(code, data.len(), "mp3_received");
+    Some(data)
+}
+
 pub struct Backend {
+    mp3_retry: Option<Mp3Retry>,
     pub rt: tokio::runtime::Runtime,
     tx: Sender<BackendEvent>,
     pub rx: Receiver<BackendEvent>,
@@ -211,6 +300,7 @@ impl Backend {
             desired_playing: false,
             load_gen: 0,
             loaded_track: None,
+            mp3_retry: None,
             pending: None,
             seen_ended: 0,
             seen_failed: 0,
@@ -308,6 +398,8 @@ impl Backend {
         self.desired_playing = false;
         self.pending = None;
         self.loaded_track = None;
+        self.mp3_retry = None;
+        self.pending_seek = None;
         self.load_gen += 1;
         self.track_error = None;
         self.engine.stop();
@@ -1411,6 +1503,8 @@ impl Backend {
         let gen_id = self.load_gen;
         diagnostics::audio(gen_id, "selected");
         self.loaded_track = Some(id);
+        self.mp3_retry = None;
+        self.pending_seek = None;
         self.desired_playing = true;
         self.pending = None;
         self.track_error = None;
@@ -1452,6 +1546,20 @@ impl Backend {
                         &stream.stream_type,
                         &stream.url,
                     ));
+                    if stream.stream_type == "mp3"
+                        && stream.url.starts_with("https://")
+                        && let Some(session) = &self.session
+                    {
+                        self.mp3_retry = Some(Mp3Retry {
+                            client: session.client.http().clone(),
+                            started: std::time::Instant::now(),
+                            url: stream.url.clone(),
+                            meta: meta.clone(),
+                            opened: self.engine.status.opened_seq(),
+                            task: None,
+                            result: None,
+                        });
+                    }
                     self.engine.load(generation, track_id, stream.url, meta);
                     if self.resume_pos > 0.5 {
                         self.pending_seek = Some(self.resume_pos);
@@ -1549,6 +1657,51 @@ impl Backend {
         self.engine.play();
     }
 
+    // Race a slow Windows URL open against one bounded, cancellable HTTP request.
+    // The current track owns the retry. Switching tracks drops its receiver and task.
+    fn poll_mp3_retry(&mut self) {
+        let Some(retry) = self.mp3_retry.as_mut() else {
+            return;
+        };
+        let status = &self.engine.status;
+        if status.generation() != self.load_gen
+            || status.opened_seq() != retry.opened
+            || status.state() != EngineState::Loading
+        {
+            self.mp3_retry = None;
+            return;
+        }
+        if retry.started.elapsed() < std::time::Duration::from_secs(3) || !self.desired_playing {
+            return;
+        }
+        let play = self.load_gen;
+        if let Some(rx) = &retry.result {
+            match rx.try_recv() {
+                Ok(Some(bytes)) => {
+                    let Some(id) = self.loaded_track else { return };
+                    let meta = retry.meta.clone();
+                    self.mp3_retry = None;
+                    diagnostics::audio(play, "memory_retry");
+                    self.engine
+                        .open(play, id, crate::audio::AudioSource::Mp3(bytes), meta);
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.mp3_retry = None
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+            }
+        } else {
+            let client = retry.client.clone();
+            let url = std::mem::take(&mut retry.url);
+            let (tx, rx) = std::sync::mpsc::channel();
+            diagnostics::audio(play, "media_request");
+            retry.result = Some(rx);
+            retry.task = Some(self.rt.spawn(async move {
+                let _ = tx.send(fetch_mp3(client, url, play).await);
+            }));
+        }
+    }
+
     /// Polls the native engine and mirrors its real state into `PlaybackState`.
     pub fn sync_playback(&mut self, play: &mut PlaybackState, cat: &Catalog) -> PlaybackTick {
         if (play.volume - self.last_volume).abs() > 0.004 {
@@ -1559,6 +1712,7 @@ impl Backend {
             self.last_muted = play.muted;
             self.engine.set_muted(self.last_muted);
         }
+        self.poll_mp3_retry();
         let status = &self.engine.status;
         let st = status.state();
         let id = play.id();
@@ -1783,6 +1937,62 @@ fn live_catalog_summary() {
             .iter()
             .any(|a| a.name.to_lowercase().contains("швец"))
     );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn stalled_uri_uses_memory() {
+    diagnostics::set_enabled(true);
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+    // Hold the original Windows request open and serve silent MPEG-1 frames
+    // only on the retry connection. Neither server needs a VK account.
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let media = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}/stall.mp3", stalled.local_addr().unwrap());
+    let url = format!("http://{}/audio.mp3", media.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut client, _) = media.accept().unwrap();
+        let mut buf = [0; 4096];
+        client.read(&mut buf).unwrap();
+        let mut frame = vec![0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+        let body = frame.repeat(200);
+        write!(client,"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+        client.write_all(&body).unwrap();
+    });
+    let mut b = Backend::new(false);
+    b.load_gen = 42;
+    b.loaded_track = Some(1);
+    b.desired_playing = true;
+    b.engine.set_muted(true);
+    b.engine.load(42, 1, uri, TrackMeta::default());
+    b.engine.play();
+    b.mp3_retry = Some(Mp3Retry {
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        started: std::time::Instant::now(),
+        url,
+        meta: TrackMeta::default(),
+        opened: 0,
+        task: None,
+        result: None,
+    });
+    for _ in 0..200 {
+        b.poll_mp3_retry();
+        if b.engine.status.position() > 0.3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let report = diagnostics::report(b.engine.status.state(), 0., true);
+    println!("{report}");
+    assert!(report.contains("memory_retry") && report.contains("position_advancing"));
+    assert!(b.engine.status.position() > 0.3);
+    b.engine.dispose();
 }
 
 #[cfg(test)]
