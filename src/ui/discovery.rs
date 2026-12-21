@@ -1292,6 +1292,44 @@ impl App {
     pub(super) fn catalog_rails(&mut self, u: &mut Ui, blocks: Vec<RealHomeBlock>) {
         let mut shown = 0usize;
         for (bi, rb) in blocks.iter().enumerate() {
+            let friends: Vec<_> = rb
+                .links
+                .iter()
+                .filter(|(_, l)| l.destination.starts_with("friend:"))
+                .collect();
+            if !friends.is_empty() {
+                heading(u, "Музыка друзей");
+                for (art, link) in friends {
+                    let row = block(u, 62.);
+                    if !u.is_rect_visible(row) {
+                        continue;
+                    }
+                    let a = hit(u, row);
+                    if a.hovered() {
+                        fill(u, row, 10., CARD);
+                    }
+                    if *art != crate::images::NO_ART {
+                        self.images.draw(
+                            u,
+                            *art,
+                            rect(row.left() + 8., row.top() + 6., 50., 50.),
+                            25.,
+                        );
+                    }
+                    fit(
+                        u,
+                        row.with_min_x(row.left() + 72.),
+                        &link.title,
+                        16.,
+                        true,
+                        WHITE,
+                    );
+                    if a.clicked() {
+                        self.browse.detail = Some((link.destination.clone(), link.title.clone()));
+                    }
+                }
+                shown += 1;
+            }
             let clips: Vec<_> = rb
                 .links
                 .iter()
@@ -1303,7 +1341,10 @@ impl App {
                 shown += 1;
             }
             let mut items: Vec<RealHomeItem> = (0..rb.links.len())
-                .filter(|&i| !rb.links[i].1.destination.starts_with("video:"))
+                .filter(|&i| {
+                    !rb.links[i].1.destination.starts_with("video:")
+                        && !rb.links[i].1.destination.starts_with("friend:")
+                })
                 .map(RealHomeItem::Link)
                 .collect();
             items.extend(rb.album_indices.iter().copied().map(RealHomeItem::Album));
@@ -1440,7 +1481,8 @@ impl App {
                                     || l.destination.starts_with("friend:");
                                 let artist = crate::vk::artist_link(&l.destination);
                                 let album = crate::vk::album_link(&l.destination);
-                                let web = crate::vk::vk_url(&l.destination);
+                                let route = crate::vk::catalog_route(&l.destination);
+                                let web = route.is_none() && crate::vk::vk_url(&l.destination);
                                 let local = library_shortcut(&l.title, &l.destination);
                                 fit(
                                     v,
@@ -1472,7 +1514,7 @@ impl App {
                                     "Открыть артиста"
                                 } else if album.is_some() {
                                     "Открыть альбом"
-                                } else if internal {
+                                } else if internal || route.is_some() {
                                     "Открыть музыку"
                                 } else if web {
                                     "Открыть раздел VK в браузере"
@@ -1494,6 +1536,11 @@ impl App {
                                         pl.cover_url = l.image.clone();
                                         let index = self.upsert_playlist(&pl);
                                         self.go(Page::List(index));
+                                    } else if let Some(route) = route {
+                                        if !matches!(self.s.page, Page::Explore | Page::Books | Page::Kids | Page::Friends) {
+                                            self.go(Page::Explore);
+                                        }
+                                        self.browse.detail = Some((route, l.title.clone()));
                                     } else if internal {
                                         self.browse.detail =
                                             Some((l.destination.clone(), l.title.clone()))

@@ -17,6 +17,24 @@ mod updates;
 mod vk;
 use eframe::egui;
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    {
+        // Wry child views require X11 (including XWayland).
+        // SAFETY: executed before GTK and any other threads are started.
+        if std::env::var_os("DISPLAY").is_some() {
+            unsafe {
+                std::env::remove_var("WAYLAND_DISPLAY");
+                std::env::set_var("GDK_BACKEND", "x11");
+                // Keep WebKit children off the parent GLX swap chain on X11.
+                for flag in ["WEBKIT_DISABLE_DMABUF_RENDERER", "WEBKIT_DISABLE_COMPOSITING_MODE"] {
+                    if std::env::var_os(flag).is_none() {
+                        std::env::set_var(flag, "1");
+                    }
+                }
+            }
+        }
+        gtk::init().expect("Wavely requires GTK and a graphical session");
+    }
     let demo = std::env::args().any(|a| a == "--review");
     let state = if demo {
         storage::load_demo()

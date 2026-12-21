@@ -1,6 +1,5 @@
-//! Multi-account storage. Non-secret profile metadata lives in
-//! `%LOCALAPPDATA%\Wavely\accounts.json`; access tokens are kept only in Windows
-//! Credential Manager (DPAPI-protected per user) and never written to disk files.
+//! Multi-account storage. Only profile metadata goes in accounts.json.
+//! Tokens use Windows Credential Manager or Linux Secret Service.
 
 use crate::vk::VkProfile;
 use serde::{Deserialize, Serialize};
@@ -15,6 +14,18 @@ pub fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".local/share")
+        })
+        .join("wavely")
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("HOME"))
@@ -336,15 +347,65 @@ fn cred_delete(target: &str) -> Result<(), String> {
         .map_err(|e| format!("Credential Manager: {e}"))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn cred_write(target: &str, secret: &str) -> Result<(), String> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let msg = "Не удалось сохранить вход. Проверьте secret-tool и разблокируйте связку ключей.";
+    let mut child = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label=Wavely VK",
+            "application",
+            "wavely",
+            "account",
+            target,
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| msg)?;
+    let sent = child.stdin.take().unwrap().write_all(secret.as_bytes());
+    if child.wait().is_ok_and(|s| s.success()) && sent.is_ok() {
+        Ok(())
+    } else {
+        Err(msg.into())
+    }
+}
+#[cfg(target_os = "linux")]
+fn cred_read(target: &str) -> Option<String> {
+    let out = std::process::Command::new("secret-tool")
+        .args(["lookup", "application", "wavely", "account", target])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+#[cfg(target_os = "linux")]
+fn cred_delete(target: &str) -> Result<(), String> {
+    let out = std::process::Command::new("secret-tool")
+        .args(["clear", "application", "wavely", "account", target])
+        .output();
+    if out.is_ok_and(|o| o.status.success()) {
+        Ok(())
+    } else {
+        Err("Не удалось удалить ключ Wavely".into())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn cred_write(_target: &str, _secret: &str) -> Result<(), String> {
     Err("Windows Credential Manager недоступен".into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn cred_read(_target: &str) -> Option<String> {
     None
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn cred_delete(_target: &str) -> Result<(), String> {
     Ok(())
 }
@@ -365,4 +426,15 @@ mod tests {
         assert!(cred_read(target).is_none());
         println!("credential manager roundtrip ok");
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires an unlocked test keyring"]
+fn linux_keyring_roundtrip() {
+    let key = format!("wavely-test-{}", std::process::id());
+    cred_write(&key, "test-value").unwrap();
+    assert_eq!(cred_read(&key).as_deref(), Some("test-value"));
+    cred_delete(&key).unwrap();
+    assert!(cred_read(&key).is_none());
 }

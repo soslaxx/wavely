@@ -1,0 +1,28 @@
+# Build alongside the source tree, or use the staged payload from package.sh.
+pkgname=wavely
+pkgver=0.4.6
+pkgrel=1
+pkgdesc='Desktop client for VK Music'
+arch=(x86_64)
+url=https://github.com/soslaxx/wavely
+license=('BSD-2-Clause')
+depends=(gtk3 webkit2gtk-4.1 libxkbcommon-x11 libglvnd mpv libsecret xdg-utils libappindicator-gtk3)
+optdepends=('gst-libav: video codecs' 'gst-plugins-good: media playback' 'gst-plugins-bad: HLS support' 'gnome-keyring: login credentials via Secret Service' 'xorg-xwayland: Wayland sessions')
+makedepends=(cargo pkgconf)
+options=(!debug !strip)
+build() {
+    if [[ ! -d "$startdir/payload" ]]; then
+        cd "$startdir/../.."
+        cargo build --locked --release --target-dir "$srcdir/target"
+    fi
+}
+package() {
+    if [[ -d "$startdir/payload" ]]; then
+        cp -a "$startdir/payload/usr" "$pkgdir/"
+    else
+        install -Dm755 "$srcdir/target/release/wavely" "$pkgdir/usr/bin/wavely"
+        install -Dm644 "$startdir/wavely.desktop" "$pkgdir/usr/share/applications/wavely.desktop"
+        install -Dm644 "$startdir/../../assets/logo.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/wavely.png"
+        install -Dm644 "$startdir/../../LICENSE" "$pkgdir/usr/share/licenses/wavely/LICENSE"
+    fi
+}

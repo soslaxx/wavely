@@ -13,6 +13,23 @@ use std::{
 
 const API: &str = "https://api.github.com/repos/soslaxx/wavely/releases/latest";
 const ROOT: &str = "https://github.com/soslaxx/wavely/releases/download";
+#[cfg(target_os = "linux")]
+fn asset() -> &'static str {
+    if std::env::var_os("APPIMAGE").is_some() {
+        "Wavely-x86_64.AppImage"
+    } else if std::path::Path::new("/etc/arch-release").exists() {
+        "wavely-x86_64.pkg.tar.zst"
+    } else if std::path::Path::new("/etc/debian_version").exists() {
+        "wavely-amd64.deb"
+    } else {
+        "wavely-x86_64.rpm"
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn asset() -> &'static str {
+    ASSET
+}
+#[cfg(any(test, not(target_os = "linux")))]
 const ASSET: &str = if cfg!(target_arch = "aarch64") {
     "Wavely-Setup-arm64.exe"
 } else {
@@ -115,8 +132,12 @@ fn check(current: &Version) -> Result<Option<Update>> {
     if !resp.status().is_success() {
         return Err(NETWORK);
     }
-    let release = serde_json::from_reader(resp.take(1024 * 1024)).map_err(|_| NETWORK)?;
-    select(release, current, ASSET)
+    let release: Release = serde_json::from_reader(resp.take(1024 * 1024)).map_err(|_| NETWORK)?;
+    #[cfg(target_os = "linux")]
+    if !release.assets.iter().any(|a| a.name == asset()) {
+        return Ok(None);
+    }
+    select(release, current, asset())
 }
 
 fn copy_verified(mut input: impl Read, mut out: impl Write, u: &Update) -> Result<()> {
@@ -143,7 +164,7 @@ fn copy_verified(mut input: impl Read, mut out: impl Write, u: &Update) -> Resul
 fn path(version: &Version) -> PathBuf {
     crate::accounts::data_dir()
         .join("updates")
-        .join(format!("{version}-{ASSET}"))
+        .join(format!("{version}-{}", asset()))
 }
 fn download(u: &Update, dest: PathBuf) -> Result<PathBuf> {
     let dir = dest.parent().ok_or(SAVE)?;
@@ -198,7 +219,23 @@ fn install(u: &Update) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn install(u: &Update) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = download(u, path(&u.version))?;
+    if file.extension().is_some_and(|s| s == "AppImage") {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| SAVE)?;
+    }
+    std::process::Command::new("xdg-open")
+        .arg(file.parent().ok_or(SAVE)?)
+        .status()
+        .map_err(|_| SAVE)?
+        .success()
+        .then_some(())
+        .ok_or("Не удалось открыть папку обновлений")
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn install(_: &Update) -> Result<()> {
     Err("Только для Windows")
 }
@@ -281,8 +318,16 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const TEST_PACKAGES: [&str; 6] = [
+        "Wavely-Setup-x64.exe",
+        "Wavely-Setup-arm64.exe",
+        "wavely-amd64.deb",
+        "wavely-x86_64.rpm",
+        "wavely-x86_64.pkg.tar.zst",
+        "Wavely-x86_64.AppImage",
+    ];
     fn sample(tag: &str) -> Release {
-        let assets = ["Wavely-Setup-x64.exe", "Wavely-Setup-arm64.exe"]
+        let assets = TEST_PACKAGES
             .map(|name| Asset {
                 name: name.into(),
                 size: 3,
@@ -306,7 +351,7 @@ mod tests {
         let mut draft = sample("v1.0.0");
         draft.draft = true;
         assert!(select(draft, &v, ASSET).unwrap().is_none());
-        for a in ["Wavely-Setup-x64.exe", "Wavely-Setup-arm64.exe"] {
+        for a in TEST_PACKAGES {
             let update = select(sample("v0.4.10"), &v, a).unwrap().unwrap();
             assert!(update.url.ends_with(a));
             assert!(copy_verified(&b"abc"[..], std::io::sink(), &update).is_ok());

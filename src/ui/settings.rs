@@ -245,6 +245,9 @@ fn matches(row: &OptionRow, q: &str) -> bool {
 }
 impl App {
     pub(super) fn settings(&mut self, u: &mut Ui) {
+        self.desktop
+            .original
+            .get_or_insert_with(|| self.s.settings.clone());
         let r = u.max_rect().shrink2(vec2(24., 12.));
         let narrow = r.width() < 780.;
         let w = r.width().min(1172.);
@@ -449,6 +452,7 @@ impl App {
                 {
                     self.reset_group(k);
                 }
+                if k==0 {let b=block(v,40.); if chip(v,b,"undo-2","Сбросить все настройки",CARD,WHITE){self.desktop.reset=true;}}
                 self.special_settings(v, k);
                 for (i, row) in ROWS.iter().enumerate().filter(|(_, r)| r.group == k) {
                     let (b, r) = split(v, row.name, row.help, row.wide);
@@ -1228,7 +1232,11 @@ impl App {
         }
         u.add_space(8.);
         for t in [
-            "Rust  ·  egui  ·  Windows Media Foundation",
+            if cfg!(target_os = "linux") {
+                "Rust  ·  egui  ·  mpv"
+            } else {
+                "Rust  ·  egui  ·  Windows Media Foundation"
+            },
             "Onest  ·  SIL OFL     /     Lucide  ·  ISC, MIT",
         ] {
             let b = block(u, 22.);

@@ -1229,11 +1229,16 @@ impl LoginUi {
                 {
                     self.submit_phone(backend);
                 }
-                let back = Rect::from_center_size(pos2(cx, top + 184.), vec2(w, 34.));
+                ui.painter().text(
+                    pos2(cx, top + 166.), Align2::CENTER_CENTER,
+                    "Вход по номеру может не сработать. Рекомендуем QR-код.",
+                    font(12., false), MUTED,
+                );
+                let back = Rect::from_center_size(pos2(cx, top + 197.), vec2(w, 34.));
                 if self.link(ui, back, "Войти по QR-коду") {
                     self.start_qr(backend, true);
                 }
-                let back2 = Rect::from_center_size(pos2(cx, top + 222.), vec2(w, 34.));
+                let back2 = Rect::from_center_size(pos2(cx, top + 235.), vec2(w, 34.));
                 if self.link(ui, back2, "Назад к способам входа") {
                     self.back_to_choice();
                 }

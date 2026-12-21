@@ -12,7 +12,7 @@ pub(super) struct Dialog {
     pub challenge: Challenge,
     text: String,
     focus: Option<&'static str>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     view: Option<wry::WebView>,
     bounds: [i32; 4],
     completed: Option<Receiver<String>>,
@@ -23,7 +23,7 @@ impl Dialog {
             challenge,
             text: String::new(),
             focus: Some("captcha-input"),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             view: None,
             bounds: [0; 4],
             completed: None,
@@ -109,11 +109,11 @@ impl Dialog {
         Outcome::Wait
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn show_vk(&mut self, _: &eframe::Frame, _: Rect, _: f32) -> bool {
         false
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn show_vk(&mut self, frame: &eframe::Frame, r: Rect, scale: f32) -> bool {
         let pixels = [r.left(), r.top(), r.width(), r.height()].map(|n| (n * scale).round() as i32);
         let b = wry::Rect {

@@ -83,6 +83,49 @@ impl Mix {
                 ))
             }
         }
+        // Keep VK choices untouched and complement partial lists with local preferences.
+        {
+            let existing = self
+                .groups
+                .iter()
+                .flat_map(|(_, _, options)| options.iter().map(|(_, label)| label.to_lowercase()))
+                .collect::<BTreeSet<_>>();
+            let items = [
+                (1, "Рок"),
+                (2, "Поп"),
+                (3, "Рэп и хип-хоп"),
+                (4, "Лёгкая музыка"),
+                (5, "Хаус и танцевальная"),
+                (6, "Инструментальная"),
+                (7, "Метал"),
+                (8, "Дабстеп"),
+                (10, "Драм-н-бейс"),
+                (11, "Транс"),
+                (12, "Шансон"),
+                (13, "Этническая"),
+                (14, "Акустика и вокал"),
+                (15, "Регги"),
+                (16, "Классика"),
+                (17, "Инди-поп"),
+                (18, "Другое"),
+                (19, "Речь"),
+                (21, "Альтернатива"),
+                (22, "Электропоп и диско"),
+                (1001, "Джаз и блюз"),
+            ];
+            let missing: Vec<_> = items
+                .into_iter()
+                .filter(|(_, t)| !existing.contains(&t.to_lowercase()))
+                .map(|(i, t)| (i.to_string(), t.into()))
+                .collect();
+            if !missing.is_empty() {
+                self.groups.push((
+                    "wavely_genres".into(),
+                    "Жанры · в первую очередь".into(),
+                    missing,
+                ));
+            }
+        }
         self.error = self
             .groups
             .is_empty()
@@ -468,5 +511,31 @@ impl App {
                 let _ = tx.send((owner, id, name));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod genre_checks {
+    use super::*;
+    #[test]
+    fn supplements_partial_genres_without_replacing_vk_settings() {
+        let mut mix = Mix::default();
+        mix.receive(
+            Ok(
+                serde_json::json!({"categories":[{"id":"genre","title":"Жанры",
+            "options":[{"id":"vk-rock","title":"Рок","selected":true}]}]}),
+            ),
+            None,
+        );
+        assert!(mix.saved["genre"].contains("vk-rock"));
+        let extra = &mix
+            .groups
+            .iter()
+            .find(|(k, _, _)| k == "wavely_genres")
+            .unwrap()
+            .2;
+        assert_eq!(extra.len(), 20);
+        assert!(extra.iter().any(|(id, _)| id == "1001"));
+        assert!(!extra.iter().any(|(id, _)| id == "1"));
     }
 }

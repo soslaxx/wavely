@@ -366,10 +366,10 @@ impl App {
         if self.sing.engine.timed {
             let e = self.s.offsets.entry(id).or_default();
             if btn(u, x - 67., y, "minus", "Текст раньше на 0,1 с", MUTED, 16.) {
-                *e = (*e - 1).max(-100)
+                *e = (*e - 1).max(-990)
             }
             if btn(u, x + 67., y, "plus", "Текст позже на 0,1 с", MUTED, 16.) {
-                *e = (*e + 1).min(100)
+                *e = (*e + 1).min(990)
             }
             if chip(
                 u,

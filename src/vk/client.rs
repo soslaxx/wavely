@@ -243,7 +243,7 @@ impl VkClient {
             Ok(true) => Ok(()),
             Ok(false) => Err(VkError::Cancelled),
             Err(_) => Err(VkError::Unsupported(
-                "Не удалось сохранить обновлённую сессию в Windows".into(),
+                (if cfg!(target_os="linux") { "Не удалось сохранить обновлённую сессию в связке ключей" } else { "Не удалось сохранить обновлённую сессию в Windows" }).into(),
             )),
         }
     }

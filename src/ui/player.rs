@@ -88,7 +88,7 @@ impl App {
             })
         }
         if let Some(test) = self.review.as_mut() {
-            test.like_x = span + 108.;
+            test.like_x = span + left + 24.;
         }
         if d.like && w > 700. {
             self.like(u, span + left + 24., y, id);
@@ -954,7 +954,7 @@ impl App {
                         &mut v,
                         x,
                         b.center().y,
-                        "Системный вывод Windows",
+                        if cfg!(target_os = "linux") { "Системный вывод Linux" } else { "Системный вывод Windows" },
                         15.,
                         true,
                         WHITE,
@@ -963,7 +963,7 @@ impl App {
                     fit(
                         &mut v,
                         b,
-                        "Устройство воспроизведения выбирается в параметрах звука Windows",
+                        if cfg!(target_os = "linux") { "Устройство воспроизведения выбирается в настройках звука системы" } else { "Устройство воспроизведения выбирается в параметрах звука Windows" },
                         12.5,
                         false,
                         MUTED,

@@ -896,6 +896,39 @@ pub fn vk_url(s: &str) -> bool {
             )
     })
 }
+/// Keep catalog destinations inside the music client. Ordinary VK pages stay external.
+pub fn catalog_route(link: &str) -> Option<String> {
+    if !vk_url(link) {
+        return None;
+    }
+    let u = url::Url::parse(link).ok()?;
+    let path = u.path().trim_matches('/');
+    if let Some(key) = path.strip_prefix("audio") {
+        let mut fields = key.split('_');
+        if fields.next()?.parse::<i64>().is_ok()
+            && fields.next().is_some_and(|id| id.parse::<u64>().is_ok())
+            && key.len() < 200
+            && key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Some(format!("audio:{key}"));
+        }
+    }
+    [
+        "music",
+        "audio",
+        "podcast",
+        "book",
+        "kids",
+        "audiobook",
+        "artist/",
+        "show/",
+    ]
+    .iter()
+    .any(|p| path.starts_with(p))
+    .then(|| format!("catalog:{link}"))
+}
 fn add_media(v: &Value, blocks: &mut Vec<VkBlock>) {
     let raw = v.get("section").unwrap_or(v);
     for row in raw["blocks"]
@@ -973,10 +1006,34 @@ fn add_media(v: &Value, blocks: &mut Vec<VkBlock>) {
                 }
             }
             if key == "podcasts" {
-                title = val_str(item, "podcast_title");
+                let podcast = val_str(item, "podcast_title");
+                if title.is_empty() {
+                    title = podcast.clone()
+                } else if subtitle.is_empty() {
+                    subtitle = podcast
+                }
+                if let Some(mut episode) = VkAudio::from_json(item.get("audio").unwrap_or(item))
+                    && (episode
+                        .url
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("https://"))
+                        || !episode.streams.is_empty())
+                {
+                    if episode.artist.is_empty() {
+                        episode.artist = subtitle.clone()
+                    }
+                    if episode.title == "Без названия" {
+                        episode.title = title.clone()
+                    }
+                    block.audios.push(episode);
+                    continue;
+                }
                 if destination.is_empty() {
                     destination = val_str(row, "url");
                 }
+            }
+            if destination.starts_with('/') && !destination.starts_with("//") {
+                destination = format!("https://vk.ru{destination}")
             }
             if !vk_url(&destination) {
                 destination.clear()
@@ -1137,4 +1194,25 @@ fn nested_titles() {
         "A & B"
     );
     assert_eq!(release_title(&serde_json::json!({"title":" UNNAMED "})), "");
+}
+
+#[cfg(test)]
+mod routes_test {
+    use super::catalog_route;
+    #[test]
+    fn native_catalog_links_are_scoped_to_vk() {
+        assert_eq!(
+            catalog_route("https://vk.ru/audio-12_34").as_deref(),
+            Some("audio:-12_34")
+        );
+        for url in [
+            "https://vk.ru/podcast-22_41",
+            "https://vk.com/music/kids",
+            "https://vk.ru/audiobook-1_2",
+        ] {
+            assert_eq!(catalog_route(url), Some(format!("catalog:{url}")));
+        }
+        assert!(catalog_route("https://vk.ru.example.org/music/kids").is_none());
+        assert!(catalog_route("https://vk.ru/feed").is_none());
+    }
 }

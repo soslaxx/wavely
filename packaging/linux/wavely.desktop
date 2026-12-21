@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wavely
+Comment=Desktop client for VK Music
+Comment[ru]=Клиент VK Музыки
+Exec=wavely
+Icon=wavely
+Terminal=false
+Categories=AudioVideo;Audio;Player;

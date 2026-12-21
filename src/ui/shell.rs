@@ -256,7 +256,17 @@ impl App {
             }
         }
         let bar = rect(0., h - bar_h, w, bar_h);
-        self.bottom(&mut child(u, bar, "bar"), bar);
+        // The animated side panels change the number of preceding widgets.
+        // Keep transport button IDs stable from pointer press to release.
+        let mut controls = u.new_child(
+            UiBuilder::new()
+                .id("main-player-bar")
+                .max_rect(bar)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        controls.set_clip_rect(bar.intersect(u.clip_rect()));
+        controls.spacing_mut().item_spacing = Vec2::ZERO;
+        self.bottom(&mut controls, bar);
         if !maximized && !self.fs {
             resize(u, r)
         }

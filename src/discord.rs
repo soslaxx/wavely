@@ -171,7 +171,32 @@ async fn connect(app: &str) -> io::Result<tokio::net::windows::named_pipe::Named
 fn command(n: usize, v: Option<Value>) -> Value {
     json!({"cmd":"SET_ACTIVITY","args":{"pid":std::process::id(),"activity":v},"nonce":n.to_string()})
 }
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+async fn connect(app: &str) -> io::Result<tokio::net::UnixStream> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or(io::ErrorKind::NotConnected)?;
+    connect_in(&base, app).await
+}
+#[cfg(target_os = "linux")]
+async fn connect_in(base: &std::path::Path, app: &str) -> io::Result<tokio::net::UnixStream> {
+    for folder in ["", "app/com.discordapp.Discord", "snap.discord"] {
+        for i in 0..10 {
+            if let Ok(mut pipe) =
+                tokio::net::UnixStream::connect(base.join(folder).join(format!("discord-ipc-{i}")))
+                    .await
+            {
+                send(&mut pipe, 0, &json!({"v":1,"client_id":app})).await?;
+                let (op, reply) = read(&mut pipe).await?;
+                if op == 1 && reply["evt"] == "READY" {
+                    return Ok(pipe);
+                }
+            }
+        }
+    }
+    Err(io::ErrorKind::NotConnected.into())
+}
+#[cfg(any(windows, target_os = "linux"))]
 async fn run(app: String, mut rx: watch::Receiver<Option<Value>>, status: Arc<AtomicU8>) {
     let mut nonce = 0;
     while rx.has_changed().is_ok() {
@@ -215,7 +240,7 @@ async fn run(app: String, mut rx: watch::Receiver<Option<Value>>, status: Arc<At
         tokio::select! {_=sleep(Duration::from_secs(8))=>{},v=rx.changed()=>if v.is_err(){return}}
     }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 async fn run(_: String, _: watch::Receiver<Option<Value>>, status: Arc<AtomicU8>) {
     status.store(4, Ordering::Relaxed);
 }
@@ -257,6 +282,21 @@ mod tests {
             assert_eq!(v["assets"]["large_image"], "https://example.org/cover.jpg");
             assert_eq!(v["timestamps"]["start"], 100);
         }
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_discord_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = tokio::net::UnixListener::bind(dir.path().join("discord-ipc-1")).unwrap();
+        let peer = async {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let (op, hello) = read(&mut socket).await.unwrap();
+            assert_eq!(op, 0);
+            assert_eq!(hello["client_id"], DEFAULT_ID);
+            send(&mut socket, 1, &json!({"evt":"READY"})).await.unwrap();
+        };
+        let (client, ()) = tokio::join!(connect_in(dir.path(), DEFAULT_ID), peer);
+        client.unwrap();
     }
     #[cfg(windows)]
     #[tokio::test]

@@ -93,6 +93,7 @@ enum AudioCmd {
     Seek(f64),
     SetVolume(f32),
     SetMuted(bool),
+    Equalizer([f32; 5]),
     Dispose,
 }
 
@@ -274,6 +275,9 @@ impl NativeAudioEngine {
     pub fn set_muted(&self, muted: bool) {
         let _ = self.tx.send(AudioCmd::SetMuted(muted));
     }
+    pub fn equalizer(&self, bands: [f32; 5]) {
+        let _ = self.tx.send(AudioCmd::Equalizer(bands));
+    }
     pub fn dispose(&self) {
         let _ = self.tx.send(AudioCmd::Dispose);
     }
@@ -304,6 +308,102 @@ mod platform {
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     use windows::core::{HSTRING, IInspectable};
 
+    use windows::Media::Audio::{
+        AudioGraph, AudioGraphSettings, EqualizerEffectDefinition, MediaSourceAudioInputNode,
+    };
+    struct Filter {
+        graph: AudioGraph,
+        input: MediaSourceAudioInputNode,
+        effect: EqualizerEffectDefinition,
+        ended: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for Filter {
+        fn drop(&mut self) {
+            let _ = self.graph.Stop();
+            let _ = self.graph.Close();
+        }
+    }
+    impl Filter {
+        fn create(source: &MediaSource, eq: [f32; 5], gain: f64) -> windows::core::Result<Self> {
+            let settings =
+                AudioGraphSettings::Create(windows::Media::Render::AudioRenderCategory::Media)?;
+            let graph = AudioGraph::CreateAsync(&settings)?.get()?.Graph()?;
+            let out = graph
+                .CreateDeviceOutputNodeAsync()?
+                .get()?
+                .DeviceOutputNode()?;
+            let input = graph
+                .CreateMediaSourceAudioInputNodeAsync(source)?
+                .get()?
+                .Node()?;
+            input.AddOutgoingConnection(&out)?;
+            input.SetOutgoingGain(gain)?;
+            let effect = EqualizerEffectDefinition::Create(&graph)?;
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done = ended.clone();
+            input.MediaSourceCompleted(&TypedEventHandler::<
+                MediaSourceAudioInputNode,
+                IInspectable,
+            >::new(move |_, _| {
+                done.store(true, Ordering::Release);
+                Ok(())
+            }))?;
+            let filter = Self {
+                graph,
+                input,
+                effect,
+                ended,
+            };
+            filter.adjust(eq)?;
+            use windows::core::Interface;
+            let def: windows::Media::Effects::IAudioEffectDefinition = filter.effect.cast()?;
+            filter.input.EffectDefinitions()?.Append(&def)?;
+            Ok(filter)
+        }
+        fn adjust(&self, eq: [f32; 5]) -> windows::core::Result<()> {
+            let bands = self.effect.Bands()?;
+            for (i, hz) in [100., 600., 3000., 10000.].into_iter().enumerate() {
+                let band = bands.GetAt(i as u32)?;
+                band.SetFrequencyCenter(hz)?;
+                band.SetBandwidth(1.5)?;
+                band.SetGain(10f64.powf(eq[i].clamp(-12., 12.) as f64 / 20.))?;
+            }
+            Ok(())
+        }
+        fn seek(&self, seconds: f64) {
+            self.ended.store(false, Ordering::Release);
+            let _ = self.input.Seek(TimeSpan {
+                Duration: (seconds * 1e7) as i64,
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows output device"]
+    fn graph_equalizer_plays_and_seeks() {
+        use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
+        let stream = InMemoryRandomAccessStream::new().unwrap();
+        let writer = DataWriter::new().unwrap();
+        let mut frame = vec![0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+        writer.WriteBytes(&frame.repeat(150)).unwrap();
+        stream
+            .WriteAsync(&writer.DetachBuffer().unwrap())
+            .unwrap()
+            .get()
+            .unwrap();
+        stream.Seek(0).unwrap();
+        let source = MediaSource::CreateFromStream(&stream, &HSTRING::from("audio/mpeg")).unwrap();
+        let f = Filter::create(&source, [-12., 0., 6., 12., 0.], 0.).unwrap();
+        f.graph.Start().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(now_ms(f.input.Position().unwrap()) > 20);
+        f.adjust([0.; 5]).unwrap();
+        f.seek(1.7);
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert!(now_ms(f.input.Position().unwrap()) > 1400);
+    }
     struct Events {
         opened: Arc<AtomicU64>,
         ended: Arc<AtomicU64>,
@@ -546,6 +646,10 @@ mod platform {
         let mut interrupted = None;
         let mut retry_pause = true;
         let mut ctx: Option<PlayerCtx> = None;
+        let mut eq = [0f32; 5];
+        let mut filter: Option<Filter> = None;
+        let mut last_uri: Option<String> = None;
+        let mut last_stream: Option<windows::Storage::Streams::InMemoryRandomAccessStream> = None;
         let mut desired_playing = false;
         loop {
             let ev = if ctx.is_some() {
@@ -606,7 +710,93 @@ mod platform {
                         }
                     }
                     let Some(c) = ctx.as_mut() else { continue };
+                    if let AudioCmd::Equalizer(bands) = &cmd {
+                        eq = *bands;
+                        if let Some(f) = &filter {
+                            let _ = f.adjust(eq);
+                        } else if (last_uri.is_some() || last_stream.is_some())
+                            && eq[..4] != [0.; 4]
+                            && matches!(status.state(), EngineState::Playing | EngineState::Paused)
+                        {
+                            let start = || -> windows::core::Result<Filter> {
+                                let source = if let Some(stream) = &last_stream {
+                                    let copy = stream.CloneStream()?;
+                                    copy.Seek(0)?;
+                                    MediaSource::CreateFromStream(
+                                        &copy,
+                                        &HSTRING::from("audio/mpeg"),
+                                    )?
+                                } else {
+                                    let uri = Uri::CreateUri(&HSTRING::from(
+                                        last_uri.as_deref().unwrap_or_default(),
+                                    ))?;
+                                    MediaSource::CreateFromUri(&uri)?
+                                };
+                                Filter::create(
+                                    &source,
+                                    eq,
+                                    if c.muted { 0. } else { c.volume as f64 },
+                                )
+                            };
+                            if let Ok(f) = start() {
+                                let _ = c.player.Pause();
+                                f.seek(status.position());
+                                if desired_playing {
+                                    let _ = f.graph.Start();
+                                }
+                                filter = Some(f);
+                            } else {
+                                diagnostics::audio(c.load_generation, "eq_unavailable");
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(f) = &filter {
+                        match &cmd {
+                            AudioCmd::Play => {
+                                desired_playing = true;
+                                let _ = f.graph.Start();
+                                status.set_state(EngineState::Playing);
+                                continue;
+                            }
+                            AudioCmd::Pause => {
+                                desired_playing = false;
+                                let _ = f.graph.Stop();
+                                status.set_state(EngineState::Paused);
+                                continue;
+                            }
+                            AudioCmd::Seek(pos) => {
+                                f.seek(*pos);
+                                status
+                                    .position_ms
+                                    .store((*pos * 1000.) as i64, Ordering::Relaxed);
+                                status.set_state(if desired_playing {
+                                    EngineState::Playing
+                                } else {
+                                    EngineState::Paused
+                                });
+                                continue;
+                            }
+                            AudioCmd::SetVolume(v) => {
+                                let _ =
+                                    f.input
+                                        .SetOutgoingGain(if c.muted { 0. } else { *v as f64 });
+                            }
+                            AudioCmd::SetMuted(v) => {
+                                let _ =
+                                    f.input
+                                        .SetOutgoingGain(if *v { 0. } else { c.volume as f64 });
+                            }
+                            AudioCmd::Stop => {
+                                filter = None;
+                                last_uri = None;
+                                last_stream = None;
+                            }
+                            _ => {}
+                        }
+                    }
                     match cmd {
+                        AudioCmd::Equalizer(_) => {}
                         AudioCmd::Dispose => break,
                         AudioCmd::Load {
                             generation,
@@ -620,6 +810,12 @@ mod platform {
                             interrupted = None;
                             retry_pause = true;
                             let _ = c.player.Pause();
+                            filter = None;
+                            last_stream = None;
+                            last_uri = match &source {
+                                AudioSource::Uri(s) => Some(s.clone()),
+                                _ => None,
+                            };
                             c.load_generation = generation;
                             diagnostics::audio(generation, "open_requested");
                             opening_since = Some(std::time::Instant::now());
@@ -659,12 +855,26 @@ mod platform {
                                         stream.WriteAsync(&writer.DetachBuffer()?)?.get()?;
                                         stream.Seek(0)?;
                                         stage = "memory_source";
+                                        last_stream = Some(stream.clone());
                                         MediaSource::CreateFromStream(
                                             &stream,
                                             &HSTRING::from("audio/mpeg"),
                                         )?
                                     }
                                 };
+                                if eq[..4] != [0.; 4] {
+                                    match Filter::create(
+                                        &source,
+                                        eq,
+                                        if c.muted { 0. } else { c.volume as f64 },
+                                    ) {
+                                        Ok(f) => {
+                                            filter = Some(f);
+                                            return Ok(());
+                                        }
+                                        Err(_) => diagnostics::audio(generation, "eq_unavailable"),
+                                    }
+                                }
                                 stage = "create_item";
                                 let item = MediaPlaybackItem::Create(&source)?;
                                 stage = "set_source";
@@ -677,6 +887,19 @@ mod platform {
                             })();
                             match result {
                                 Ok(()) => {
+                                    if let Some(f) = &filter {
+                                        if desired_playing {
+                                            let _ = f.graph.Start();
+                                        }
+                                        c.awaiting_open = false;
+                                        status.opened_seq.fetch_add(1, Ordering::Release);
+                                        status.set_state(if desired_playing {
+                                            EngineState::Playing
+                                        } else {
+                                            EngineState::Paused
+                                        });
+                                        continue;
+                                    }
                                     status.set_state(EngineState::Loading);
                                     if desired_playing {
                                         if let Err(e) = c.player.Play() {
@@ -774,6 +997,16 @@ mod platform {
                     // The Windows session can still describe the previous source
                     // or report None after failure. Only a new load can retry it.
                     if matches!(status.state(), EngineState::Resolving | EngineState::Error) {
+                        continue;
+                    }
+                    if let Some(f) = &filter {
+                        if let Ok(pos) = f.input.Position() {
+                            status.position_ms.store(now_ms(pos), Ordering::Relaxed);
+                        }
+                        if f.ended.swap(false, Ordering::AcqRel) {
+                            status.set_state(EngineState::Ended);
+                            status.ended_seq.fetch_add(1, Ordering::Release);
+                        }
                         continue;
                     }
                     let opened_now = c.opened.load(Ordering::Acquire);
@@ -941,7 +1174,12 @@ fn engine_thread(rx: mpsc::Receiver<AudioCmd>, status: Arc<AudioStatus>) {
     platform::run(rx, status);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::run as engine_thread;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn engine_thread(_rx: mpsc::Receiver<AudioCmd>, status: Arc<AudioStatus>) {
     status.set_state(EngineState::Error);
     if let Ok(mut e) = status.error.lock() {

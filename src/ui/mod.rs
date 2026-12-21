@@ -111,7 +111,9 @@ struct LibrarySync {
     pending: HashMap<usize, bool>,
     restart: bool,
 }
+mod desktop;
 pub struct App {
+    desktop: desktop::Desktop,
     providers: providers::Sources,
     bulk: library::LibraryJobs,
     discord: crate::discord::Presence,
@@ -386,6 +388,7 @@ impl App {
             cover_time: -1.,
             palette: DEFAULT,
             review: demo.then(review::Review::from_args),
+            desktop: desktop::Desktop::new(demo,cc),
             exit: false,
             was_max: false,
             search_pending_at: None,
@@ -1854,6 +1857,7 @@ impl App {
         self.go(Page::Artist(index));
     }
     fn go(&mut self, p: Page) {
+        if p!=Page::Settings && self.guard_settings(desktop::Intent::Go(p)){return}
         self.full = false;
         if p != self.s.page {
             self.back.push(self.s.page);
@@ -1862,6 +1866,7 @@ impl App {
         }
     }
     fn change(&mut self, p: Page) {
+        if p!=Page::Settings {self.desktop.original=None;}
         self.s.page = p;
         self.browse.detail = None;
         self.full = false;
@@ -1956,6 +1961,7 @@ impl App {
         }
     }
     fn navigate(&mut self, back: bool) {
+        if !self.full && self.guard_settings(desktop::Intent::Navigate(back)){return}
         if self.full {
             self.full = false;
             return;
@@ -2414,7 +2420,7 @@ impl App {
             v.override_font_id = Some(font(s.design.body, false));
             v.animation_time = self.duration(0.225);
         });
-        if self.review.is_none()
+        if self.review.is_none() && self.desktop.original.is_none()
             && self.now - self.last_save > if self.s.play.playing { 12. } else { 5. }
         {
             self.storage.save(&self.s);
@@ -2423,10 +2429,7 @@ impl App {
         if self.storage.error.try_recv().is_ok() {
             self.notify("Ошибка сохранения настроек")
         }
-        if c.input(|i| i.viewport().close_requested()) && self.s.settings.minimize && !self.exit {
-            c.send_viewport_cmd(ViewportCommand::CancelClose);
-            c.send_viewport_cmd(ViewportCommand::Minimized(true))
-        }
+
     }
 
     pub(super) fn start_mix_id(&mut self, mix_id: String) {
@@ -2499,6 +2502,14 @@ impl App {
     }
     fn handle_track_ended(&mut self) {
         if self.s.play.repeat == 2 {
+            #[cfg(target_os = "linux")]
+            {
+                // mpv unloads the file on EOF, so a seek alone cannot repeat it.
+                self.s.play.pos = 0.;
+                self.backend.set_resume(0.);
+                self.backend.load_current(self.s.play.id(), &self.cat);
+            }
+            #[cfg(not(target_os = "linux"))]
             self.backend.restart_current();
             return;
         }
@@ -2526,7 +2537,20 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, c: &Context, frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        {
+            for _ in 0..32 {
+                if !gtk::events_pending() {
+                    break;
+                }
+                gtk::main_iteration_do(false);
+            }
+            if self.video.is_some() || self.login.is_some() {
+                c.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         self.now = c.input(|i| i.time);
+        self.desktop_frame(c);
         crate::diagnostics::set_enabled(self.s.settings.playback_log);
         if c.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::D)) {
             self.export_log();
@@ -2570,7 +2594,7 @@ impl eframe::App for App {
         if self.real {
             self.discord.update(&self.backend.rt, &self.s, &self.cat);
         }
-        if c.input(|i| i.viewport().minimized.unwrap_or(false)) {
+        if self.desktop.hidden || c.input(|i| i.viewport().minimized.unwrap_or(false)) {
             c.request_repaint_after(Duration::from_millis(500));
             return;
         }

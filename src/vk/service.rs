@@ -120,6 +120,36 @@ impl VkMusic {
     }
 
     pub async fn browse_section(&self, id: &str, cursor: Option<&str>) -> Result<VkFeed, VkError> {
+        if let Some(url) = id
+            .strip_prefix("catalog:")
+            .filter(|url| super::catalog_route(url).is_some())
+        {
+            if let Some(cursor) = cursor
+                && let Some(section) = url::Url::parse(url).ok().and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "section_id")
+                        .map(|(_, v)| v.into_owned())
+                })
+            {
+                return self.section(&section, Some(cursor)).await;
+            }
+            let mut feed = self.audio_catalog(Some(url), None).await?;
+            feed.next_from = None;
+            if feed.audios.is_empty()
+                && feed.blocks.is_empty()
+                && feed.playlists.is_empty()
+                && let Some(key) = feed.default_section.as_deref()
+            {
+                return self.section(key, cursor).await;
+            }
+            return Ok(feed);
+        }
+        if let Some(key) = id.strip_prefix("audio:") {
+            return Ok(VkFeed {
+                audios: self.audio_by_id(&[key.to_owned()]).await?,
+                ..Default::default()
+            });
+        }
         if id == "for-you" {
             let audios = self.recommendations(None, 100, 0).await?;
             if audios.is_empty() {

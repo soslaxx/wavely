@@ -884,6 +884,19 @@ impl Backend {
         let tx = self.tx.clone();
         let account_id = session.account_id;
         self.rt.spawn(async move {
+            let mut parsed =
+                options.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let genres: Vec<i64> = parsed
+                .as_mut()
+                .and_then(|v| v.as_object_mut()?.remove("wavely_genres"))
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            let options = parsed
+                .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                .map(|v| v.to_string());
             let mut attempts = 0;
             let result = loop {
                 if token.load(Ordering::Acquire) != gen_id {
@@ -900,6 +913,33 @@ impl Backend {
                 match res {
                     Ok(mut rows) => {
                         rows.retain(|a| !known.contains(&a.key()));
+                        if !genres.is_empty() {
+                            let wanted = |t: &crate::vk::VkAudio| {
+                                t.genre_id.is_some_and(|i| genres.contains(&i))
+                            };
+                            if !rows.iter().any(wanted) {
+                                let i = genres[request_id as usize % genres.len()];
+                                if let Ok(popular) =
+                                    session.music.popular(Some(i), known.len() / 5, 12).await
+                                {
+                                    let mut keys = rows
+                                        .iter()
+                                        .map(|a| a.key())
+                                        .collect::<std::collections::BTreeSet<_>>();
+                                    rows.splice(
+                                        0..0,
+                                        popular
+                                            .into_iter()
+                                            .filter(|a| {
+                                                !known.contains(&a.key()) && keys.insert(a.key())
+                                            })
+                                            .take(3),
+                                    );
+                                }
+                            } else {
+                                rows.sort_by_key(|t| !wanted(t));
+                            }
+                        }
                         if !rows.is_empty() || attempts >= 3 {
                             break Ok(rows);
                         }
@@ -1951,7 +1991,7 @@ fn live_catalog_summary() {
     );
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 #[test]
 #[ignore]
 fn delayed_queue_poll() {
@@ -1985,6 +2025,7 @@ fn delayed_queue_poll() {
             }
         };
         wait(&|| b.engine.status.position() > 0.6);
+        #[cfg(windows)]
         if generation == 2 {
             b.engine.interrupt_session();
             wait(&|| b.engine.status.state() == EngineState::Paused);

@@ -4,7 +4,7 @@ use crate::vk::{CatalogLink, player_url};
 pub(super) struct Player {
     title: String,
     url: String,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     view: Option<wry::WebView>,
     bounds: [i32; 4],
     failed: bool,
@@ -57,10 +57,10 @@ impl App {
                     self.video = Some(Player {
                         title: link.title.clone(),
                         url: url.into(),
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         view: None,
                         bounds: [0; 4],
-                        failed: !cfg!(windows),
+                        failed: !cfg!(any(windows, target_os = "linux")),
                     });
                     u.ctx().request_repaint();
                 }
@@ -95,7 +95,7 @@ impl Player {
                 ) {
                     c.open_url(OpenUrl::new_tab(&self.url));
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows,target_os="linux"))]
                 {
                     let scale = c.pixels_per_point();
                     let bounds = [
@@ -136,7 +136,7 @@ impl Player {
                         u,
                         r.center().x,
                         r.center().y,
-                        "Не удалось открыть плеер VK. Проверьте WebView2 или откройте клип в VK.",
+                        if cfg!(target_os = "linux") { "Не удалось открыть плеер VK. Проверьте WebKitGTK или откройте клип в VK." } else { "Не удалось открыть плеер VK. Проверьте WebView2 или откройте клип в VK." },
                         16.,
                         false,
                         MUTED,

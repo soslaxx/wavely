@@ -121,12 +121,16 @@ impl Log {
     }
     fn render(&self, state: EngineState, volume: f32, muted: bool, build: u16) -> String {
         let mut out = format!(
-            "Wavely {} | {} {} | Windows build {}\n",
+            "Wavely {} | {} {}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
-            build
         );
+        if cfg!(target_os = "linux") {
+            out.push_str(" | mpv\n");
+        } else {
+            let _ = writeln!(out, " | Windows build {build}");
+        }
         let _ = writeln!(
             out,
             "Playback diagnostics v1 | state={} volume={:.0}% muted={muted}",

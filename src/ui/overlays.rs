@@ -165,7 +165,7 @@ impl App {
             Dialog::Delete(_) => ("Удалить плейлист?", 440., 186.),
             Dialog::Confirm => ("Удалить выбранные треки?", 466., 186.),
             Dialog::Add(_) => ("Добавить в плейлист", 432., 390.),
-            Dialog::Equalizer => ("Эквалайзер", 496., 390.),
+            Dialog::Equalizer => ("Эквалайзер", 496., 342.),
             Dialog::Devices => ("Устройства", 436., 292.),
         };
         let key = Id::new(format!("{d:?}"));
@@ -500,7 +500,7 @@ impl App {
                                 fit(
                                     v,
                                     r,
-                                    "Системный вывод Windows",
+                                    if cfg!(target_os = "linux") { "Системный вывод Linux" } else { "Системный вывод Windows" },
                                     15.,
                                     true,
                                     WHITE,
@@ -509,12 +509,12 @@ impl App {
                                 fit(
                                     v,
                                     r,
-                                    "Устройство воспроизведения выбирается в параметрах звука Windows. Wavely использует системный проигрыватель Windows Media.",
+                                    if cfg!(target_os = "linux") { "Устройство воспроизведения выбирается в настройках звука системы." } else { "Устройство воспроизведения выбирается в параметрах звука Windows. Wavely использует системный проигрыватель Windows Media." },
                                     13.,
                                     false,
                                     MUTED,
                                 );
-                                caption(v, "Media Foundation · Windows Media Player");
+                                caption(v, if cfg!(target_os = "linux") { "Linux · mpv" } else { "Media Foundation · Windows Media Player" });
                             } else {
                                 for (i, n) in ["Этот компьютер", "Наушники Егора", "Телефон"]
                                     .iter()
@@ -541,7 +541,7 @@ impl App {
                             }
                         }
                         Dialog::Equalizer => {
-                            for (i, n) in ["60 Гц", "250 Гц", "1 кГц", "4 кГц", "16 кГц"]
+                            for (i, n) in ["100 Гц", "600 Гц", "3 кГц", "10 кГц"]
                                 .iter()
                                 .enumerate()
                             {

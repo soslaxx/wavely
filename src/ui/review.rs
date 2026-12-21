@@ -34,6 +34,19 @@ impl App {
             if f == 5 {
                 c.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1440., 900.)));
             }
+            // Wait before clicking controls that move during panel transitions.
+            if (f == 790 && self.panel == 0
+                && c.animate_bool_with_time(Id::new("panel-slide"), false, self.duration(0.39))
+                    > 0.001)
+                || (f == 1280
+                    && self.s.settings.design.nav == 1
+                    && !self.s.settings.collapsed
+                    && c.animate_bool_with_time(Id::new("sidebar"), true, self.duration(0.36))
+                        < 0.999)
+            {
+                self.review = Some(test);
+                return;
+            }
             // The drag starts on a handle that moves with the queue panel.
             if f == 710
                 && self.panel == 1

@@ -274,7 +274,7 @@ impl AuthApi {
     ) -> Result<QrAuthCode, VkError> {
         let params = vec![
             ("anonymous_token".into(), anon_token.into()),
-            ("device_name".into(), "Wavely Windows".into()),
+            ("device_name".into(), (if cfg!(target_os="linux") { "Wavely Linux" } else { "Wavely Windows" }).into()),
             ("auth_code_flow".into(), "0".into()),
             ("verification_hash".into(), String::new()),
             (

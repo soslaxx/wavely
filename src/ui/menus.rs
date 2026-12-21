@@ -1161,8 +1161,10 @@ impl App {
             Zoom => self.s.settings.design.zoom = i,
             Profile => match i {
                 0 => {
-                    self.exit = true;
-                    c.send_viewport_cmd(ViewportCommand::Close);
+                    if !self.guard_settings(super::desktop::Intent::Exit) {
+                        self.exit = true;
+                        c.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
                 1 => self.open_login(true),
                 2 | 3 => {
