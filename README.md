@@ -11,14 +11,14 @@
 
 <p align="center">
   <b><a href="https://github.com/soslaxx/wavely/releases/latest/download/Wavely-Setup-x64.exe">Скачать для Intel и AMD</a></b>　·　
-  <b><a href="https://github.com/soslaxx/wavely/releases/latest/download/Wavely-Setup-arm64.exe">Скачать для ARM64</a></b>
+  <b><a href="https://github.com/soslaxx/wavely/releases/download/v0.4.8/Wavely-0.4.8-android-universal.apk">Скачать для Android 13+</a></b>
 </p>
 
 ![Главная Wavely с VK Миксом, библиотекой и очередью на демонстрационных данных](docs/home.png)
 
 ## Windows
 
-1. Выберите **x64** для большинства ПК с Intel или AMD. Для Windows на Snapdragon выберите **ARM64**. Архитектуру можно проверить в параметрах Windows в разделе «Система → О системе → Тип системы».
+1. Выберите **x64** для большинства ПК с Intel или AMD. Windows ARM64 доступен в [релизе 0.4.6](https://github.com/soslaxx/wavely/releases/tag/v0.4.6). Архитектуру можно проверить в параметрах Windows в разделе «Система → О системе → Тип системы».
 2. Запустите установщик. По умолчанию он добавит Wavely в `Program Files\Wavely` и создаст ярлык в меню «Пуск». Для установки нужны права администратора.
 3. Войдите в VK и дождитесь загрузки медиатеки. Нажмите **Ctrl + K**, чтобы найти первого исполнителя, или настройте VK Микс на главной.
 
