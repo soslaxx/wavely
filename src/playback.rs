@@ -9,6 +9,15 @@ pub struct Queue {
     pub source: String,
     pub original: Option<Vec<usize>>,
 }
+impl Queue {
+    pub fn advance(&mut self) -> Option<usize> {
+        let next = self.index.checked_add(1)?;
+        let id = *self.ids.get(next)?;
+        self.index = next;
+        Some(id)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PlaybackState {
     pub queue: Queue,

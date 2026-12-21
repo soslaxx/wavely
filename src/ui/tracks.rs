@@ -88,7 +88,7 @@ impl App {
                 60.,
             );
             if self.small_track(u, rr, id) {
-                if self.s.play.id() == id {
+                if self.s.play.id() == id && self.s.play.queue.source == source {
                     self.toggle()
                 } else {
                     let queue = if source == "Мои треки" {
@@ -749,7 +749,10 @@ impl App {
             } else {
                 f.selected.clear();
                 f.anchor = i;
-                if active && self.s.play.queue.source == self.page_name(page) {
+                if active
+                    && self.s.play.queue.source == self.page_name(page)
+                    && self.s.play.queue.ids == ids
+                {
                     self.toggle()
                 } else {
                     self.start(ids.to_vec(), i, self.page_name(page))

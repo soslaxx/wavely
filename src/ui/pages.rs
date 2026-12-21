@@ -1032,7 +1032,14 @@ impl App {
         }
         if u.is_rect_visible(r) && self.small_track(u, r, ids[i]) {
             self.remember_query();
-            self.start(ids.to_vec(), i, "Поиск")
+            if self.s.play.queue.source == "Поиск"
+                && self.s.play.queue.ids == ids
+                && self.s.play.queue.index == i
+            {
+                self.toggle()
+            } else {
+                self.start(ids.to_vec(), i, "Поиск")
+            }
         }
     }
 }

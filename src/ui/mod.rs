@@ -1236,6 +1236,18 @@ impl App {
                     // Advance the background sync cursor by the number of audios received.
                     self.backend.synced_tracks = offset + audios.len();
                     self.lib_error = None;
+                    // Extend a queue started before the other library pages arrived.
+                    // Never overwrite a sorted, shuffled or manually edited queue.
+                    if self.s.play.queue.source == "Мои треки"
+                        && self.s.play.queue.original.is_none()
+                        && self.s.play.queue.ids.len() < self.s.library.len()
+                    {
+                        let library = self.s.ordered_library();
+                        if library.starts_with(&self.s.play.queue.ids) {
+                            self.s.play.queue.ids = library;
+                            self.queue_cache = None;
+                        }
+                    }
                     // Initial queue: use loaded library if nothing was selected yet.
                     if self.s.play.queue.ids == vec![0] && !self.s.library.is_empty() {
                         let ids = self.s.ordered_library();
@@ -2491,10 +2503,7 @@ impl App {
             return;
         }
         let q_len = self.s.play.queue.ids.len();
-        let index = self.s.play.queue.index;
-        if index + 1 < q_len {
-            self.s.play.queue.index = index + 1;
-            let id = self.s.play.id();
+        if let Some(id) = self.s.play.queue.advance() {
             self.s.play.pos = 0.0;
             self.backend.set_resume(0.0);
             self.backend.load_current(id, &self.cat);
@@ -2509,6 +2518,7 @@ impl App {
                 self.backend.load_current(id, &self.cat);
             }
         } else {
+            self.backend.desired_playing = false;
             self.s.play.playing = false;
             self.s.play.loading = false;
         }

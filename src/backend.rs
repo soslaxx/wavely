@@ -398,6 +398,7 @@ impl Backend {
         self.desired_playing = false;
         self.pending = None;
         self.loaded_track = None;
+        self.resume_pos = 0.;
         self.mp3_retry = None;
         self.pending_seek = None;
         self.load_gen += 1;
@@ -1622,7 +1623,12 @@ impl Backend {
                     self.engine.play();
                 }
             }
-            EngineState::Idle | EngineState::Ended | EngineState::Error => {
+            EngineState::Idle | EngineState::Error => {
+                self.set_resume(play.pos as f64);
+                self.load_current(id, cat);
+            }
+            EngineState::Ended => {
+                self.set_resume(0.0);
                 self.load_current(play.id(), cat);
             }
         }
@@ -1714,6 +1720,8 @@ impl Backend {
         }
         self.poll_mp3_retry();
         let status = &self.engine.status;
+        // Acquire the completion counter before the state it publishes.
+        let ended = status.ended_seq();
         let st = status.state();
         let id = play.id();
         let track_len = cat.tracks.get(id).map(|t| t.length as f32).unwrap_or(0.0);
@@ -1774,10 +1782,14 @@ impl Backend {
             play.pos = play.duration;
         }
 
-        let ended = status.ended_seq();
         if ended != self.seen_ended {
             self.seen_ended = ended;
-            if st == EngineState::Ended {
+            if st == EngineState::Ended
+                && status.generation() == self.load_gen
+                && self.loaded_track == Some(id)
+            {
+                diagnostics::audio(self.load_gen, "queue_end");
+                play.pos = 0.;
                 return PlaybackTick::Ended;
             }
         }
@@ -1937,6 +1949,72 @@ fn live_catalog_summary() {
             .iter()
             .any(|a| a.name.to_lowercase().contains("швец"))
     );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore]
+fn delayed_queue_poll() {
+    use std::time::{Duration, Instant};
+    let mut b = Backend::new(false);
+    let cat = Catalog::new();
+    let mut play = PlaybackState::empty();
+    play.muted = true;
+    b.engine.set_muted(true);
+    for (generation, source) in [(1, "Поиск"), (2, "Мои треки")] {
+        play.queue.ids = vec![3, 1, 2];
+        play.queue.index = 1;
+        play.queue.source = source.into();
+        b.load_gen = generation;
+        b.loaded_track = Some(1);
+        b.desired_playing = true;
+        let mut frame = vec![0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+        b.engine.open(
+            generation,
+            1,
+            crate::audio::AudioSource::Mp3(frame.repeat(98)),
+            TrackMeta::default(),
+        );
+        b.engine.play();
+        let wait = |condition: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !condition() {
+                assert!(start.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        };
+        wait(&|| b.engine.status.position() > 0.6);
+        if generation == 2 {
+            b.engine.interrupt_session();
+            wait(&|| b.engine.status.state() == EngineState::Paused);
+            let saved = b.engine.status.position();
+            assert!(saved > 0.5);
+            wait(&|| b.engine.status.state() == EngineState::Playing);
+            assert!(b.engine.status.position() > saved - 0.25);
+        }
+        b.pause();
+        wait(&|| b.engine.status.state() == EngineState::Paused);
+        let pos = b.engine.status.position();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(b.engine.status.state(), EngineState::Paused);
+        b.toggle_play(&mut play, &cat);
+        wait(&|| b.engine.status.position() > pos + 0.1);
+        wait(&|| b.engine.status.state() == EngineState::Ended);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(matches!(
+            b.sync_playback(&mut play, &cat),
+            PlaybackTick::Ended
+        ));
+        assert!(matches!(
+            b.sync_playback(&mut play, &cat),
+            PlaybackTick::None
+        ));
+        assert_eq!(play.queue.advance(), Some(2));
+        assert_eq!(play.queue.advance(), None);
+        assert_eq!(play.queue.source, source);
+    }
+    b.engine.dispose();
 }
 
 #[cfg(test)]

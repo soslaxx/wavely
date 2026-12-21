@@ -88,6 +88,8 @@ enum AudioCmd {
     Play,
     Pause,
     Stop,
+    #[cfg(test)]
+    InterruptSession,
     Seek(f64),
     SetVolume(f32),
     SetMuted(bool),
@@ -252,6 +254,10 @@ impl NativeAudioEngine {
 
     pub fn play(&self) {
         let _ = self.tx.send(AudioCmd::Play);
+    }
+    #[cfg(test)]
+    pub fn interrupt_session(&self) {
+        self.tx.send(AudioCmd::InterruptSession).unwrap();
     }
     pub fn pause(&self) {
         let _ = self.tx.send(AudioCmd::Pause);
@@ -512,6 +518,19 @@ mod platform {
         let _ = updater.Update();
     }
 
+    fn restore_position(c: &PlayerCtx, status: &AudioStatus) {
+        let saved = status.position_ms.load(Ordering::Relaxed);
+        if saved > 500
+            && let Ok(session) = c.player.PlaybackSession()
+            && session.Position().map(now_ms).is_ok_and(|pos| pos == 0)
+        {
+            diagnostics::audio(c.load_generation, "restore_position");
+            let _ = session.SetPosition(TimeSpan {
+                Duration: saved * 10_000,
+            });
+        }
+    }
+
     enum Event {
         Cmd(AudioCmd),
         Tick,
@@ -524,6 +543,8 @@ mod platform {
         let mut opening_since = None;
         let mut opening_warned = false;
         let mut awaiting_progress = false;
+        let mut interrupted = None;
+        let mut retry_pause = true;
         let mut ctx: Option<PlayerCtx> = None;
         let mut desired_playing = false;
         loop {
@@ -593,6 +614,11 @@ mod platform {
                             source,
                             meta,
                         } => {
+                            if generation != status.generation() {
+                                continue;
+                            }
+                            interrupted = None;
+                            retry_pause = true;
                             let _ = c.player.Pause();
                             c.load_generation = generation;
                             diagnostics::audio(generation, "open_requested");
@@ -604,7 +630,6 @@ mod platform {
                             c.opened_seen = c.opened.load(Ordering::Acquire);
                             c.ended_seen = c.ended.load(Ordering::Acquire);
                             c.failed_seen = c.failed.load(Ordering::Acquire);
-                            status.generation.store(generation, Ordering::Release);
                             status.track_id.store(track_id as u64, Ordering::Release);
                             status.position_ms.store(0, Ordering::Relaxed);
                             status
@@ -676,7 +701,12 @@ mod platform {
                             }
                         }
                         AudioCmd::Play => {
+                            interrupted = None;
+                            retry_pause = true;
                             desired_playing = true;
+                            if status.state() == EngineState::Paused {
+                                restore_position(c, &status);
+                            }
                             if let Err(e) = c.player.Play() {
                                 diagnostics::windows_error(
                                     c.load_generation,
@@ -685,6 +715,16 @@ mod platform {
                                     e.code().0,
                                 );
                             }
+                        }
+                        #[cfg(test)]
+                        AudioCmd::InterruptSession => {
+                            // Emulate a system interruption without sending user Pause.
+                            c.player.Pause().unwrap();
+                            c.player
+                                .PlaybackSession()
+                                .unwrap()
+                                .SetPosition(TimeSpan { Duration: 0 })
+                                .unwrap();
                         }
                         AudioCmd::Pause => {
                             desired_playing = false;
@@ -724,7 +764,11 @@ mod platform {
                     let Some(c) = ctx.as_mut() else { continue };
                     // Setting the volume creates a MediaPlayer before any Load.
                     // Polling an empty or stopped session would turn Idle into Paused.
-                    if status.state() == EngineState::Idle {
+                    // Ended must outlive the Windows transition to Paused, even if the UI
+                    // is minimized. Seek (repeat), stop or a new load releases it.
+                    if matches!(status.state(), EngineState::Idle | EngineState::Ended)
+                        || c.load_generation != status.generation()
+                    {
                         continue;
                     }
                     // The Windows session can still describe the previous source
@@ -787,8 +831,13 @@ mod platform {
                     }
 
                     if ended_new && !c.awaiting_open {
+                        desired_playing = false;
+                        interrupted = None;
                         status.position_ms.store(0, Ordering::Relaxed);
                         status.set_state(EngineState::Ended);
+                        if let Some(s) = &c.smtc {
+                            let _ = s.SetPlaybackStatus(MediaPlaybackStatus::Paused);
+                        }
                         status.ended_seq.fetch_add(1, Ordering::Release);
                         continue;
                     }
@@ -799,13 +848,40 @@ mod platform {
                     }
 
                     if let Ok(session) = c.player.PlaybackSession() {
-                        let pos = session.Position().map(now_ms).unwrap_or(0);
+                        let Ok(position) = session.Position() else {
+                            continue;
+                        };
+                        let pos = now_ms(position);
                         let dur = session.NaturalDuration().map(now_ms).unwrap_or(0);
-                        status.position_ms.store(pos, Ordering::Relaxed);
+                        let Ok(ps) = session.PlaybackState() else {
+                            continue;
+                        };
+                        // A suspended session can temporarily report zero. Explicit seeks
+                        // already update position_ms, including a seek back to zero.
+                        if pos > 0 || ps == MediaPlaybackState::Playing {
+                            status.position_ms.store(pos, Ordering::Relaxed);
+                        }
+                        if ps == MediaPlaybackState::Paused
+                            && desired_playing
+                            && retry_pause
+                            && !awaiting_progress
+                            && status.position() > 0.5
+                            && (dur == 0 || status.position() + 1.0 < dur as f64 / 1000.)
+                        {
+                            let since = interrupted.get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed().as_millis() >= 900 {
+                                retry_pause = false;
+                                diagnostics::audio(c.load_generation, "resume_interrupted");
+                                restore_position(c, &status);
+                                let _ = c.player.Play();
+                            }
+                        } else {
+                            interrupted = None;
+                        }
                         if dur > 0 {
                             status.duration_ms.store(dur, Ordering::Relaxed);
                         }
-                        let ps = session.PlaybackState().unwrap_or(MediaPlaybackState::None);
+
                         if awaiting_progress && ps == MediaPlaybackState::Playing && pos > 0 {
                             diagnostics::audio(c.load_generation, "position_advancing");
                             awaiting_progress = false;
@@ -824,8 +900,6 @@ mod platform {
                             MediaPlaybackState::None => {
                                 if desired_playing {
                                     EngineState::Buffering
-                                } else if status.state() == EngineState::Ended {
-                                    EngineState::Ended
                                 } else {
                                     EngineState::Paused
                                 }

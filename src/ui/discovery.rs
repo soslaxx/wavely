@@ -1728,8 +1728,13 @@ impl App {
                     let playing = self.s.play.id() == id && self.s.play.playing;
                     let hover_play = track_button(v, &a, cover, playing);
                     if hover_play || a.clicked() {
-                        if hover_play && self.s.play.id() == id {
+                        if hover_play
+                            && self.s.play.id() == id
+                            && self.s.play.queue.source == source
+                        {
                             self.toggle();
+                        } else if source == "Мои треки" {
+                            self.start(self.s.ordered_library(), k, source);
                         } else {
                             self.start(ids.to_vec(), k, source);
                         }
