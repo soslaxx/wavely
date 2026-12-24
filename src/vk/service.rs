@@ -457,6 +457,7 @@ impl VkMusic {
     pub async fn artist(&self, artist_id: &str) -> Result<VkFeed, VkError> {
         let params = Self::p(&[
             ("extended", "1".to_string()),
+            ("need_blocks", "1".to_string()),
             ("artist_id", artist_id.to_string()),
         ]);
         let v = self.client.call("catalog.getAudioArtist", &params).await?;
@@ -782,7 +783,7 @@ impl VkMusic {
         Ok(())
     }
 
-    /// Fetches VK lyrics by stable `owner_id` key.
+    /// Fetches VK lyrics by `owner_id_id_access_key` (or `owner_id_id` without an access key).
     pub async fn lyrics(&self, audio_key: &str) -> Result<Option<VkLyrics>, VkError> {
         let params = Self::p(&[("audio_id", audio_key.to_string())]);
         let v = self.client.call("audio.getLyrics", &params).await?;

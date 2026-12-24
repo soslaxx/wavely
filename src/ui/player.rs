@@ -672,9 +672,10 @@ impl App {
         if let Some(err) = self.s.play.error.clone() {
             fit(v, sub, &err, 13.5, false, RED);
         } else if self.s.play.loading {
+            orbit_loader(v, pos2(x + 8., y + 14.), 8.);
             fit(
                 v,
-                sub,
+                rect(x + 22., y + 3., w - 90., 22.),
                 &format!("{}  ·  Загрузка…", self.cat.artist(id)),
                 15.,
                 false,
@@ -707,18 +708,26 @@ impl App {
             let loading = self.real
                 && !self.s.lyrics.contains_key(&id)
                 && self.cat.tracks.get(id).is_some_and(|t| t.source.is_some());
-            fit(
-                v,
-                rect(x + 16., y + 50., w - 32., 60.),
-                if loading {
-                    "Загружаем текст песни…"
-                } else {
-                    "Для этого трека пока нет текста"
-                },
-                15.,
-                true,
-                glass(190),
-            );
+            if loading {
+                orbit_loader(v, pos2(x + 32., y + 80.), 14.);
+                fit(
+                    v,
+                    rect(x + 56., y + 50., w - 72., 60.),
+                    "Загружаем текст песни…",
+                    15.,
+                    true,
+                    glass(190),
+                );
+            } else {
+                fit(
+                    v,
+                    rect(x + 16., y + 50., w - 32., 60.),
+                    "Для этого трека пока нет текста",
+                    15.,
+                    true,
+                    glass(190),
+                );
+            }
         } else {
             let len = self.sing.engine.lines.len();
             let active = self.sing.engine.at(t).min(len - 1);

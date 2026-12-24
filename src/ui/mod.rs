@@ -217,6 +217,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, s: Saved, demo: bool) -> Self {
         let c = &cc.egui_ctx;
+        crate::instance::set_context(c.clone());
         crate::images::init(c);
         c.set_visuals(Visuals::dark());
         c.options_mut(|o| o.zoom_with_keyboard = false);
@@ -2353,7 +2354,7 @@ impl App {
                     && !self.s.lyrics.contains_key(&id)
                 {
                     self.providers = providers::Sources::waiting_for_vk(id);
-                    self.backend.load_lyrics(id, src.key);
+                    self.backend.load_lyrics(id, src.lyrics_key());
                 }
                 self.s.play.duration = track.length as f32;
             }

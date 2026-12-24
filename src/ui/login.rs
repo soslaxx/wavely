@@ -46,7 +46,35 @@ enum Step {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TokenKind {
     Password,
+    PhoneConfirmation,
     WithoutPassword,
+}
+
+impl TokenKind {
+    fn grant(self) -> &'static str {
+        match self {
+            TokenKind::Password => "password",
+            TokenKind::PhoneConfirmation => "phone_confirmation_sid",
+            TokenKind::WithoutPassword => "without_password",
+        }
+    }
+}
+
+fn unwrap_two_factor(way: &str) -> &str {
+    match way {
+        "2fa_sms" => "sms",
+        "2fa_push" => "push",
+        "2fa_callreset" => "callreset",
+        "2fa_email" => "email",
+        other => other,
+    }
+}
+
+fn supported_otp_method(method: &str) -> bool {
+    matches!(
+        method,
+        "sms" | "push" | "callreset" | "email" | "codegen" | "reserve_code"
+    )
 }
 
 #[derive(Debug)]
@@ -70,6 +98,10 @@ enum LoginEvent {
     },
     Validated {
         result: Result<ValidateAccount, String>,
+    },
+    Methods {
+        sid: String,
+        result: Result<Vec<crate::vk::VerificationMethod>, String>,
     },
     OtpSent {
         method: String,
@@ -340,6 +372,42 @@ impl LoginUi {
         });
     }
 
+    fn request_methods(&mut self, backend: &Backend, sid: String) {
+        self.error = None;
+        self.busy = true;
+        self.status = "Ищем доступные способы подтверждения…".into();
+        let ctx = self.ctx.clone();
+        let tx = self.tx.clone();
+        backend.spawn(async move {
+            let result = async {
+                let anon = get_anon(&ctx).await.map_err(|e| e.user_message())?;
+                ctx.auth
+                    .get_verification_methods(&anon, &sid)
+                    .await
+                    .map_err(|e| e.user_message())
+            }
+            .await;
+            let _ = tx.send(LoginEvent::Methods { sid, result });
+        });
+    }
+
+    fn start_otp_step(&mut self, backend: &Backend, method: String) {
+        let method = unwrap_two_factor(&method).to_string();
+        self.step = Step::OtpPre;
+        self.otp_method = method.clone();
+        self.code.clear();
+        self.error = None;
+        self.phone_hint.clear();
+        if matches!(method.as_str(), "sms" | "push" | "callreset") {
+            self.request_otp(backend, method);
+        } else {
+            self.otp_sid = self.sid.clone();
+            self.busy = false;
+            self.status.clear();
+            self.focus = Some("login_code");
+        }
+    }
+
     fn request_otp(&mut self, backend: &Backend, method: String) {
         self.error = None;
         self.busy = true;
@@ -369,7 +437,12 @@ impl LoginUi {
         self.error = None;
         self.busy = true;
         self.status = "Входим в аккаунт…".into();
-        self.token_kind = TokenKind::Password;
+        let kind = if self.token_kind == TokenKind::PhoneConfirmation {
+            TokenKind::PhoneConfirmation
+        } else {
+            TokenKind::Password
+        };
+        self.token_kind = kind;
         let ctx = self.ctx.clone();
         let tx = self.tx.clone();
         let login = self.login.trim().to_string();
@@ -385,7 +458,7 @@ impl LoginUi {
                 let anon = get_anon(&ctx).await.map_err(|e| e.user_message())?;
                 let form = ctx.auth.token_form(
                     &anon,
-                    "password",
+                    kind.grant(),
                     &sid,
                     &login,
                     Some(&password),
@@ -397,10 +470,7 @@ impl LoginUi {
                     .map_err(|e| e.user_message())
             }
             .await;
-            let _ = tx.send(LoginEvent::Token {
-                kind: TokenKind::Password,
-                result,
-            });
+            let _ = tx.send(LoginEvent::Token { kind, result });
         });
     }
 
@@ -445,22 +515,17 @@ impl LoginUi {
         let password = self.password.clone();
         let sid = self.sid.clone();
         let kind = self.token_kind;
-        let grant = if kind == TokenKind::Password {
-            "password"
-        } else {
-            "without_password"
-        };
+        let grant = kind.grant();
         backend.spawn(async move {
             let result = async {
                 let anon = get_anon(&ctx).await.map_err(|e| e.user_message())?;
-                let form = ctx.auth.token_form(
-                    &anon,
-                    grant,
-                    &sid,
-                    &login,
-                    (kind == TokenKind::Password).then_some(password.as_str()),
-                    Some(&code),
-                );
+                let pass = match kind {
+                    TokenKind::Password | TokenKind::PhoneConfirmation => Some(password.as_str()),
+                    TokenKind::WithoutPassword => None,
+                };
+                let form = ctx
+                    .auth
+                    .token_form(&anon, grant, &sid, &login, pass, Some(&code));
                 ctx.auth
                     .request_token(&form)
                     .await
@@ -642,42 +707,70 @@ impl LoginUi {
                         Ok(v) => {
                             self.sid = v.sid.clone();
                             self.error = None;
-                            match v.next_method.as_deref() {
-                                None | Some("") | Some("password") => {
+                            let method = v
+                                .next_method
+                                .as_deref()
+                                .map(unwrap_two_factor)
+                                .unwrap_or("");
+                            match method {
+                                "" | "password" => {
                                     self.step = Step::Password;
+                                    self.token_kind = TokenKind::Password;
                                     self.focus = Some("login_password");
                                     self.password.clear();
                                     self.code.clear();
                                     self.in_otp_2fa = false;
                                 }
-                                Some(m @ ("sms" | "push" | "callreset")) => {
-                                    self.step = Step::OtpPre;
-                                    self.otp_method = m.to_string();
-                                    self.code.clear();
-                                    self.request_otp(backend, m.to_string());
+                                m if supported_otp_method(m) => {
+                                    self.start_otp_step(backend, m.to_string());
                                 }
-                                Some("passkey") => {
-                                    self.step = Step::Phone;
-                                    self.set_error(
-                                        "Вход по ключу доступа пока не поддерживается в Wavely. Используйте QR-код или пароль",
-                                    );
-                                }
-                                Some(_) => {
-                                    self.step = Step::Phone;
-                                    self.set_error(
-                                        "Для этого аккаунта включён другой способ подтверждения. Используйте вход по QR-коду",
-                                    );
+                                _ => {
+                                    self.request_methods(backend, v.sid.clone());
                                 }
                             }
                         }
                         Err(e) => self.set_error(e),
                     }
                 }
+                LoginEvent::Methods { sid, result } => {
+                    self.busy = false;
+                    match result {
+                        Ok(mut methods) => {
+                            methods.sort_by_key(|m| m.priority);
+                            let chosen = methods
+                                .iter()
+                                .find(|m| supported_otp_method(unwrap_two_factor(&m.name)))
+                                .map(|m| m.name.clone());
+                            if let Some(method) = chosen {
+                                self.sid = sid;
+                                self.start_otp_step(backend, method);
+                            } else if methods.iter().any(|m| m.name == "passkey") {
+                                self.step = Step::Phone;
+                                self.set_error(
+                                    "Для этого аккаунта доступен только вход по ключу доступа. Используйте QR-код или включите другой способ подтверждения",
+                                );
+                            } else {
+                                self.step = Step::Phone;
+                                self.set_error(
+                                    "Для этого аккаунта не найден подходящий способ подтверждения. Используйте вход по QR-коду",
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.step = Step::Phone;
+                            self.set_error(e);
+                        }
+                    }
+                }
                 LoginEvent::OtpSent { method, result } => {
                     self.busy = false;
                     match result {
                         Ok(sent) => {
-                            self.otp_sid = sent.sid;
+                            self.otp_sid = if sent.sid.is_empty() {
+                                self.sid.clone()
+                            } else {
+                                sent.sid
+                            };
                             self.otp_method = method;
                             self.phone_hint = sent.info;
                             self.code.clear();
@@ -709,7 +802,7 @@ impl LoginUi {
                                 self.step = Step::Password;
                                 self.in_otp_2fa = false;
                                 self.password.clear();
-                                self.token_kind = TokenKind::Password;
+                                self.token_kind = TokenKind::PhoneConfirmation;
                                 self.focus = Some("login_password");
                             }
                         }
@@ -737,10 +830,11 @@ impl LoginUi {
                         if !phone_mask.is_empty() {
                             self.phone_hint = phone_mask;
                         }
-                        if validation_type == "2fa_email" {
+                        let way = unwrap_two_factor(&validation_type);
+                        if way == "email" {
                             self.otp_method = "email".into();
                         } else if self.otp_method.is_empty() {
-                            self.otp_method = validation_type.clone();
+                            self.otp_method = way.to_string();
                         }
                         self.code.clear();
                         self.error = Some(if was_2fa {
@@ -864,19 +958,6 @@ impl LoginUi {
             .galley(pos2(field.center().x, field.bottom() + 9.), g, color);
         (height + 19. - 37.).max(0.)
     }
-    fn spinner(&self, ui: &Ui, center: Pos2, now: f64) {
-        let col = accent(ui);
-        let p = ui.painter();
-        let radius = 22.0;
-        let start = now as f32 * 3.2;
-        let mut pts = Vec::new();
-        for i in 0..=28 {
-            let a = start + i as f32 / 28.0 * 1.6 * std::f32::consts::PI;
-            pts.push(center + Vec2::angled(a) * radius);
-        }
-        p.add(Shape::line(pts, Stroke::new(3.2_f32, col)));
-    }
-
     fn button(&self, ui: &mut Ui, r: Rect, text: &str, primary: bool, enabled: bool) -> bool {
         let a = ui.interact(r, ui.id().with(("login_btn", text)), Sense::click());
         let hovered = a.hovered() && enabled;
@@ -1083,7 +1164,7 @@ impl LoginUi {
         let title_y=r.top()+if matches!(self.step,Step::Qr){0.}else{64.};
         if matches!(self.step,Step::Choice){
             mid(ui,cx,r.top()+182.,if self.adding{"Добавить аккаунт"}else{"Вход в Wavely"},23.,true,WHITE);
-            mid(ui,cx,r.top()+214.,"Используйте свой аккаунт VK",14.,false,MUTED);
+            mid(ui,cx,r.top()+214.,"Ваш аккаунт VK — ключ к музыкальной вселенной",14.,false,MUTED);
         }
         let mut cancel = false;
         if allow_cancel && btn(ui,r.right()-26.,r.top()+26.,"x","Закрыть",WHITE,18.){cancel=true}
@@ -1145,7 +1226,7 @@ impl LoginUi {
                         18.,
                         Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                     );
-                    self.spinner(ui, card.center(), now);
+                    orbit_loader(ui, card.center(), 34.);
                 }
                 let mut y = card.bottom() + 30.;
                 if let Some(e) = &error {
@@ -1168,7 +1249,7 @@ impl LoginUi {
                 ui.painter().text(
                     pos2(cx, y),
                     Align2::CENTER_CENTER,
-                    "Откройте VK на телефоне и отсканируйте QR-код\nили откройте ссылку на телефоне с VK",
+                    "Наведите камеру VK на QR-код\nили откройте ссылку на телефоне с VK",
                     font(12.5, false),
                     DIM,
                 );
@@ -1231,7 +1312,7 @@ impl LoginUi {
                 }
                 ui.painter().text(
                     pos2(cx, top + 166.), Align2::CENTER_CENTER,
-                    "Вход по номеру может не сработать. Рекомендуем QR-код.",
+                    "Код подтверждения прилетит в SMS, push или на почту",
                     font(12., false), MUTED,
                 );
                 let back = Rect::from_center_size(pos2(cx, top + 197.), vec2(w, 34.));
@@ -1329,7 +1410,9 @@ impl LoginUi {
                         self.submit_otp_2fa(backend);
                     }
                 }
-                if is_pre {
+                let can_resend = is_pre
+                    && matches!(self.otp_method.as_str(), "sms" | "push" | "callreset");
+                if can_resend {
                     let again = Rect::from_center_size(pos2(cx, top + 200.), vec2(w, 34.));
                     if self.link(ui, again, "Отправить код ещё раз") && !self.busy
                     {
@@ -1337,7 +1420,10 @@ impl LoginUi {
                         self.request_otp(backend, m);
                     }
                 }
-                let back = Rect::from_center_size(pos2(cx, top + if is_pre {238.}else{200.}), vec2(w, 34.));
+                let back = Rect::from_center_size(
+                    pos2(cx, top + if can_resend { 238. } else { 200. }),
+                    vec2(w, 34.),
+                );
                 if self.link(ui, back, "Выбрать другой способ входа") {
                     self.back_to_choice();
                 }

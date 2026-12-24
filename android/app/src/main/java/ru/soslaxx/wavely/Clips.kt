@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.*
 import androidx.lifecycle.*
@@ -135,7 +136,7 @@ fun Clip() {
                             onRelease = { it.player = null },
                         )
                     }
-                    else -> CircularProgressIndicator(color = accent)
+                    else -> OrbitLoader(Modifier.size(44.dp))
                 }
                 if (cinema && custom == null)
                     Btn(I.FullscreenExit, "Свернуть", mod = Modifier.align(Alignment.TopEnd)) {

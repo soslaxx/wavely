@@ -761,7 +761,7 @@ impl App {
                     if self.real
                         && let Some(src) = self.cat.tracks.get(id).and_then(|t| t.source.clone())
                     {
-                        self.backend.load_lyrics(id, src.key);
+                        self.backend.load_lyrics(id, src.lyrics_key());
                     }
                 }
                 u.add_space(8.);

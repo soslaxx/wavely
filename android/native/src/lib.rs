@@ -23,6 +23,16 @@ static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 static CLIENTS: LazyLock<Mutex<HashMap<i64, VkMusic>>> = LazyLock::new(Default::default);
 static VERIFY: Mutex<Option<auth::Challenge>> = Mutex::new(None);
 
+fn unwrap_two_factor(way: &str) -> &str {
+    match way {
+        "2fa_sms" => "sms",
+        "2fa_push" => "push",
+        "2fa_callreset" => "callreset",
+        "2fa_email" => "email",
+        other => other,
+    }
+}
+
 async fn login(auth: &AuthApi, b: TokenBundle) -> Result<V, VkError> {
     let profile = auth.fetch_profile(&b.access_token, b.user_id).await?;
     let now = accounts::now_ts();
@@ -103,7 +113,27 @@ async fn run(x: &V) -> Result<V, VkError> {
         "phone" => {
             let t = a.get_anon_token().await?;
             let r = a.validate_account(&t, s("phone")).await?;
-            return Ok(json!({"anon":t,"sid":r.sid,"next":r.next_method,"methods":r.flow_names}));
+            let mut next = unwrap_two_factor(r.next_method.as_deref().unwrap_or("")).to_string();
+            let supported = |m: &str| {
+                matches!(
+                    m,
+                    "sms" | "push" | "callreset" | "email" | "codegen" | "reserve_code"
+                )
+            };
+            let mut methods = Vec::new();
+            if !next.is_empty() && next != "password" && !supported(&next) {
+                if let Ok(mut list) = a.get_verification_methods(&t, &r.sid).await {
+                    list.sort_by_key(|m| m.priority);
+                    methods = list
+                        .iter()
+                        .map(|m| json!({"name":m.name,"priority":m.priority,"info":m.info}))
+                        .collect();
+                    if let Some(m) = list.iter().find(|m| supported(&m.name)) {
+                        next = m.name.clone();
+                    }
+                }
+            }
+            return Ok(json!({"anon":t,"sid":r.sid,"next":next,"methods":methods,"has_another":r.has_another}));
         }
         "otp" => {
             let r = a.send_otp(anon, sid, s("method")).await?;
@@ -111,16 +141,22 @@ async fn run(x: &V) -> Result<V, VkError> {
         }
         "check" => {
             let r = a.check_otp(anon, sid, s("method"), s("code")).await?;
-            return Ok(json!({"sid":r.sid,"skip":r.can_skip_password}));
+            return Ok(json!({"sid":r.sid,"skip":r.can_skip_password,"exist":r.profile_exist}));
         }
         "token" => {
+            let grant = {
+                let g = s("grant");
+                if !g.is_empty() {
+                    g.to_string()
+                } else if !s("pass").is_empty() {
+                    "password".to_string()
+                } else {
+                    "without_password".to_string()
+                }
+            };
             let f = a.token_form(
                 anon,
-                if s("pass").is_empty() {
-                    "without_password"
-                } else {
-                    "password"
-                },
+                &grant,
                 sid,
                 s("phone"),
                 x["pass"].as_str(),

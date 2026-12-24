@@ -1196,16 +1196,7 @@ impl App {
             }
             u.add_space(8.);
         } else if !self.home_loaded {
-            let _ = block(u, 26.);
-            fit(
-                u,
-                rect(u.cursor().min.x, u.cursor().min.y, u.available_width(), 24.),
-                &"Загружаем вашу музыку…".to_string(),
-                14.,
-                false,
-                MUTED,
-            );
-            let _ = block(u, 30.);
+            loading(u, "Загружаем вашу музыку…", 96.);
         }
 
         // Recently played (real local history).

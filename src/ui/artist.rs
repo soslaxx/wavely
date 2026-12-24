@@ -500,7 +500,15 @@ impl App {
         };
         if self.browse.pending.contains(id) {
             let r = block_rect(u);
-            fit(u, r, "Загружаем ещё…", 14., false, MUTED);
+            orbit_loader(u, pos2(r.left() + 18., r.center().y), 12.);
+            fit(
+                u,
+                rect(r.left() + 40., r.top(), r.width() - 40., r.height()),
+                "Загружаем ещё…",
+                14.,
+                false,
+                MUTED,
+            );
             return;
         }
         let retry = self.browse.errors.contains_key(id);
@@ -574,23 +582,32 @@ impl App {
                 true,
                 WHITE,
             );
-            label(
-                outer,
-                x,
-                r.top() + 118.,
-                if loading && server.is_empty() {
-                    "Загружаем страницу VK…".into()
-                } else {
+            if loading && server.is_empty() {
+                orbit_loader(outer, pos2(x + 10., r.top() + 118.), 10.);
+                label(
+                    outer,
+                    x + 26.,
+                    r.top() + 118.,
+                    "Загружаем страницу VK…",
+                    14.,
+                    false,
+                    MUTED,
+                );
+            } else {
+                label(
+                    outer,
+                    x,
+                    r.top() + 118.,
                     format!(
                         "Треки VK · {}     В каталоге · {}",
                         server.len(),
                         local.len()
-                    )
-                },
-                14.,
-                false,
-                MUTED,
-            );
+                    ),
+                    14.,
+                    false,
+                    MUTED,
+                );
+            }
             let follow = self.s.follows.contains(&k);
             let b = rect(x, r.top() + 148., 158., 38.);
             if chip(

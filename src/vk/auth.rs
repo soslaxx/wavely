@@ -9,7 +9,7 @@
 use super::client::{VkClient, VkError, unwrap_vk_response};
 use super::models::{VkProfile, pick_photo, val_i64, val_str};
 use super::{
-    ANON_TOKEN_ENDPOINT, API_BASE, API_VERSION, CLIENT_ID, CLIENT_SECRET,
+    ANDROID_AUTH_HEADERS, ANON_TOKEN_ENDPOINT, API_BASE, API_VERSION, CLIENT_ID, CLIENT_SECRET,
     CONNECT_CODE_AUTH_ENDPOINT, QR_API_VERSION, TOKEN_ENDPOINT, USER_AGENT, WEB_USER_AGENT,
 };
 use serde_json::Value;
@@ -81,6 +81,14 @@ pub struct OtpSent {
     pub sid: String,
     pub info: String,
     pub code_length: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VerificationMethod {
+    pub name: String,
+    pub priority: i64,
+    pub info: String,
+    pub can_fallback: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -176,6 +184,11 @@ impl AuthApi {
             .header(reqwest::header::USER_AGENT, user_agent)
             .header(reqwest::header::ACCEPT, "application/json")
             .form(form);
+        if user_agent == USER_AGENT {
+            for (k, v) in ANDROID_AUTH_HEADERS {
+                req = req.header(k, v);
+            }
+        }
         for (k, v) in extra_headers {
             req = req.header(*k, *v);
         }
@@ -237,7 +250,7 @@ impl AuthApi {
             ("device_id".to_string(), self.device_id.clone()),
             ("https".to_string(), "1".to_string()),
             ("lang".to_string(), "ru".to_string()),
-            ("v".to_string(), QR_API_VERSION.to_string()),
+            ("v".to_string(), API_VERSION.to_string()),
         ];
         let value = self
             .post_json(ANON_TOKEN_ENDPOINT, &form, USER_AGENT, &[])
@@ -445,7 +458,7 @@ impl AuthApi {
             ),
             ("flow_type".into(), "auth_without_password".into()),
             ("api_id".into(), CLIENT_ID.into()),
-            ("passkey_supported".into(), "0".into()),
+            ("passkey_supported".into(), "1".into()),
         ];
         let v = self
             .api_call_raw("auth.validateAccount", anon_token, params)
@@ -476,6 +489,44 @@ impl AuthApi {
                 .unwrap_or(false),
             is_phone: v.get("is_phone").and_then(Value::as_bool).unwrap_or(false),
         })
+    }
+
+    /// `ecosystem.getVerificationMethods` — available confirmation methods and hints.
+    pub async fn get_verification_methods(
+        &self,
+        anon_token: &str,
+        sid: &str,
+    ) -> Result<Vec<VerificationMethod>, VkError> {
+        let url = format!(
+            "{API_BASE}ecosystem.getVerificationMethods?v={API_VERSION}&client_id={CLIENT_ID}"
+        );
+        let form = vec![
+            ("sid".to_string(), sid.to_string()),
+            ("device_id".to_string(), self.device_id.clone()),
+            ("anonymous_token".to_string(), anon_token.to_string()),
+        ];
+        let value = self.post_json(&url, &form, USER_AGENT, &[]).await?;
+        let v = unwrap_vk_response(value)?;
+        let list = v
+            .get("methods")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(list
+            .into_iter()
+            .filter_map(|m| {
+                let name = val_str(&m, "name");
+                (!name.is_empty()).then(|| VerificationMethod {
+                    name,
+                    priority: val_i64(&m, "priority").unwrap_or(0),
+                    info: val_str(&m, "info"),
+                    can_fallback: m
+                        .get("can_fallback")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect())
     }
 
     /// `ecosystem.sendOtpSms` / `sendOtpPush` / `sendOtpCallReset`.
@@ -553,6 +604,7 @@ impl AuthApi {
             ("sid".into(), sid.into()),
             ("scope".into(), "all".into()),
             ("supported_ways".into(), "push,email".into()),
+            ("device_id".into(), self.device_id.clone()),
             ("device_os".into(), "android".into()),
             ("client_id".into(), CLIENT_ID.into()),
             ("api_id".into(), CLIENT_ID.into()),
@@ -562,18 +614,20 @@ impl AuthApi {
             ("v".into(), API_VERSION.into()),
             ("anonymous_token".into(), anon_token.into()),
             ("username".into(), username.trim().into()),
-            ("2fa_supported".into(), "true".into()),
-            ("vk_connect_auth".into(), "true".into()),
         ];
         match grant_type {
-            "password" => {
+            "password" | "phone_confirmation_sid" => {
                 form.push(("flow_type".into(), "tg_flow".into()));
                 if let Some(p) = password {
                     form.push(("password".into(), p.into()));
                 }
+                form.push(("2fa_supported".into(), "true".into()));
+                form.push(("vk_connect_auth".into(), "true".into()));
             }
             "without_password" => {
                 form.push(("flow_type".into(), "auth_without_password".into()));
+                form.push(("2fa_supported".into(), "true".into()));
+                form.push(("vk_connect_auth".into(), "true".into()));
             }
             _ => {}
         }

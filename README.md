@@ -12,7 +12,7 @@
 <p align="center">
   <b><a href="https://github.com/soslaxx/wavely/releases/latest/download/Wavely-Setup-x64.exe">Скачать для Intel и AMD</a></b>　·　
   <b><a href="https://github.com/soslaxx/wavely/releases/latest/download/Wavely-Setup-arm64.exe">Скачать для ARM64</a></b>　·　
-  <b><a href="https://github.com/soslaxx/wavely/releases/download/v0.4.8/Wavely-0.4.8-android-universal.apk">Скачать для Android 13+</a></b>
+  <b><a href="https://github.com/soslaxx/wavely/releases/latest/download/wavely-android.apk">Скачать для Android 13+</a></b>
 </p>
 
 ![Главная Wavely с VK Миксом, библиотекой и очередью на демонстрационных данных](docs/home.png)
@@ -23,11 +23,13 @@
 2. Запустите установщик. По умолчанию он добавит Wavely в `Program Files\Wavely` и создаст ярлык в меню «Пуск». Для установки нужны права администратора.
 3. Войдите в VK и дождитесь загрузки медиатеки. Нажмите **Ctrl + K**, чтобы найти первого исполнителя, или настройте VK Микс на главной.
 
+Повторный запуск не создаёт второе окно: Wavely разворачивает уже работающий экземпляр из трея.
+
 Для встроенного видео нужен [Microsoft Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/). Доступность музыки и видео зависит от аккаунта и каталога VK.
 
 ## Android 13 и новее
 
-Скачайте `Wavely-<версия>-android-universal.apk` из [релизов](https://github.com/soslaxx/wavely/releases/latest). Приложение поддерживает телефон и планшет, фоновое воспроизведение, библиотеку, VK Микс и синхронизированные тексты. При запуске оно проверяет GitHub и предлагает открыть новый релиз. Проверку можно отключить в настройках.
+Скачайте `wavely-android.apk` из [релизов](https://github.com/soslaxx/wavely/releases/latest). Приложение поддерживает телефон и планшет, фоновое воспроизведение, библиотеку, VK Микс и синхронизированные тексты. При запуске оно проверяет GitHub: версия берётся из тега релиза, а обновление предлагается, если в релизе есть `wavely-android.apk`. Проверку можно отключить в настройках.
 
 Для сборки см. [инструкцию Android](android/README.md).
 

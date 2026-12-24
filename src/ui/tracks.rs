@@ -354,7 +354,7 @@ impl App {
                 Self::column_names(v, top)
             }
             if ids.is_empty() {
-                empty(v, "Здесь пока нет треков");
+                empty(v, "Здесь пока нет треков — только звёзды и тишина");
             }
             {
                 let from = 0;

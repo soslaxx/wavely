@@ -507,6 +507,41 @@ class Model(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun moreBlock(name: String, blockId: String) {
+        val f = if (name == "Главная") home else feeds[name] ?: return
+        val blocks = f.rows("blocks")
+        val block = blocks.firstOrNull { it.s("id") == blockId } ?: return
+        val cursor = block.s("next_from")
+        if (cursor.isEmpty()) return
+        runTask("more:$blockId") {
+            val next = request("section", "key" to "more:$blockId", "cursor" to cursor)
+            val nb = next.rows("blocks").firstOrNull() ?: next
+            fun merge(old: List<J>, add: List<J>): JSONArray {
+                val seen = old.map { it.toString() }.toMutableSet()
+                val out = JSONArray()
+                old.forEach { out.put(it) }
+                add.forEach { if (seen.add(it.toString())) out.put(it) }
+                return out
+            }
+            val merged = J(block.toString())
+            for (k in listOf("audios", "playlists", "albums", "artists", "mixes", "links")) {
+                val add = nb.rows(k).ifEmpty { next.rows(k) }
+                if (add.isNotEmpty()) merged.put(k, merge(block.rows(k), add))
+            }
+            val nextCursor = nb.s("next_from").ifEmpty { next.s("next_from") }
+            merged.put("next_from", nextCursor.takeUnless { it == cursor } ?: "")
+            val updated = JSONArray()
+            blocks.forEach { b -> if (b.s("id") == blockId) updated.put(merged) else updated.put(b) }
+            val combined = J(f.toString())
+            combined.put("blocks", updated)
+            for (k in listOf("audios", "playlists", "albums", "artists", "mixes", "links")) {
+                val add = nb.rows(k).ifEmpty { next.rows(k) }
+                if (add.isNotEmpty()) combined.put(k, merge(f.rows(k), add))
+            }
+            if (name == "Главная") home = combined else feeds[name] = combined
+        }
+    }
+
     fun feed(name: String, op: String, args: J, title: String = name) {
         if (name != page && guard { feed(name, op, args, title) }) return
         if (op == "section") routes[name] = args.s("key")

@@ -136,7 +136,8 @@ fun GlobalSearch() {
         else listOf("Всё", "Треки", "Артисты", "Альбомы", "Плейлисты", "Моя музыка", "Клипы")
     var tab by remember { mutableIntStateOf(0) }
     val local = m.local || tab == 5
-    var data by remember(query) { mutableStateOf(J()) }
+    val feedKey = "search$query"
+    val data = m.feeds[feedKey] ?: J()
     var busy by remember(query) { mutableStateOf(false) }
     var error by remember(query) { mutableStateOf("") }
     val localRows =
@@ -144,7 +145,7 @@ fun GlobalSearch() {
             m.library.filter { it.title.contains(query, true) || it.artist.contains(query, true) }
         }
     LaunchedEffect(query, local) {
-        if (query.isBlank() || local || data.length() > 0) return@LaunchedEffect
+        if (query.isBlank() || local || m.feeds[feedKey] != null) return@LaunchedEffect
         busy = true
         try {
             delay(340)
@@ -153,11 +154,11 @@ fun GlobalSearch() {
                     runCatching { m.request("section", "key" to "clips:$query") }.getOrNull()
                 }
                 val main = m.request("search", "key" to query)
-                data = main
+                m.feeds[feedKey] = main
                 busy = false
                 val v = clips.await()
                 if (v != null)
-                    data =
+                    m.feeds[feedKey] =
                         J(main.toString())
                             .put("blocks", JSONArray(main.rows("blocks") + v.rows("blocks")))
             }
@@ -182,7 +183,10 @@ fun GlobalSearch() {
                         it.key
                     }
             }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (busy)
+            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                OrbitLoader(Modifier.size(28.dp))
+            }
         val groups = listOf("", "audios", "artists", "albums", "playlists", "", "videos")
         val state = key(query, tab) { rememberLazyListState() }
         LazyColumn(Modifier.fillMaxSize(), state = state) {
@@ -192,7 +196,8 @@ fun GlobalSearch() {
                 item { Rail("Недавно слушали", m.history.take(12)) }
                 item { Rail("Популярное", m.feeds["Популярное"]?.songs().orEmpty().take(20)) }
             } else {
-                if (tab == 0 || tab == 2) feedBlocks(m, data, c, category = "artists")
+                if (tab == 0 || tab == 2)
+                    feedBlocks(m, data, c, category = "artists", feed = feedKey)
                 if ((tab == 0 || tab == 1) && rows.isNotEmpty()) {
                     item { Header("Треки") { tab = 1 } }
                     itemsIndexed(if (tab == 0) rows.take(5) else rows) { i, t ->
@@ -204,7 +209,7 @@ fun GlobalSearch() {
                                 m.runTask("more:$query") {
                                     val next =
                                         m.request("more", "key" to query, "offset" to rows.size)
-                                    data =
+                                    m.feeds[feedKey] =
                                         J(data.toString())
                                             .put(
                                                 "audios",
@@ -214,8 +219,9 @@ fun GlobalSearch() {
                             }
                         }
                 }
-                if (tab == 0) feedBlocks(m, data, c, onlyArtists = false)
-                else if (tab > 2) feedBlocks(m, data, c, category = groups[tab])
+                if (tab == 0) feedBlocks(m, data, c, onlyArtists = false, feed = feedKey)
+                else if (tab > 2)
+                    feedBlocks(m, data, c, category = groups[tab], feed = feedKey)
                 if (error != "")
                     item { T(error, color = dim, m = Modifier.padding(18.dp), lines = 3) }
                 if (
@@ -230,7 +236,14 @@ fun GlobalSearch() {
                                 it.rows(if (tab == 6) "links" else groups[tab]).isEmpty()
                             })
                 )
-                    item { T("Ничего не найдено", color = dim, m = Modifier.padding(18.dp)) }
+                    item {
+                        T(
+                            "Ничего не найдено — попробуйте другую орбиту поиска",
+                            color = dim,
+                            m = Modifier.padding(18.dp),
+                            lines = 2,
+                        )
+                    }
             }
         }
     }

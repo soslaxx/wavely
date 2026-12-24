@@ -8,6 +8,7 @@ mod diagnostics;
 mod discord;
 mod effects;
 mod images;
+mod instance;
 mod lyrics;
 mod model;
 mod playback;
@@ -17,6 +18,10 @@ mod updates;
 mod vk;
 use eframe::egui;
 fn main() -> eframe::Result {
+    let demo = std::env::args().any(|a| a == "--review");
+    if !demo && !instance::acquire() {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
         // Wry child views require X11 (including XWayland).
@@ -35,7 +40,6 @@ fn main() -> eframe::Result {
         }
         gtk::init().expect("Wavely requires GTK and a graphical session");
     }
-    let demo = std::env::args().any(|a| a == "--review");
     let state = if demo {
         storage::load_demo()
     } else {

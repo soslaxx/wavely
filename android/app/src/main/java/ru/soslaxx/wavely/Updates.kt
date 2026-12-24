@@ -8,14 +8,14 @@ import org.json.JSONArray
 
 private const val REPO = "https://github.com/soslaxx/wavely"
 private const val INDEX = "https://api.github.com/repos/soslaxx/wavely/releases?per_page=20"
-private val apkName =
-    Regex(
-        "^wavely[-_](?:android[-_])?v?(\\d+\\.\\d+\\.\\d+)(?:[-_](?:android|universal|release))*\\.apk$",
-        RegexOption.IGNORE_CASE,
-    )
+private const val ANDROID_ASSET = "wavely-android.apk"
+private val tagVersion = Regex("""v?(\d+\.\d+\.\d+)""")
 
-internal fun androidAssetVersion(name: String): String? =
-    apkName.matchEntire(name)?.groupValues?.get(1)
+internal fun releaseVersion(tag: String): String? =
+    tagVersion.find(tag.trim())?.groupValues?.get(1)
+
+internal fun isAndroidAsset(name: String): Boolean =
+    name.trim().equals(ANDROID_ASSET, ignoreCase = true)
 
 internal fun newerVersion(candidate: String, current: String): Boolean {
     fun parts(v: String) = v.substringBefore('-').split('.').map { it.toIntOrNull() ?: -1 }
@@ -42,16 +42,12 @@ internal suspend fun androidRelease(current: String): Pair<String, String>? =
                 .filterNot { it.optBoolean("draft") || it.optBoolean("prerelease") }
                 .forEach { release ->
                     val page = release.s("html_url")
-                    if (page.startsWith("$REPO/releases/tag/")) {
-                        for (asset in release.rows("assets")) {
-                            val version =
-                                androidAssetVersion(asset.s("name"))
-                                    ?: continue
-                            if (newerVersion(version, latest)) {
-                                latest = version
-                                link = page
-                            }
-                        }
+                    val version = releaseVersion(release.s("tag_name")) ?: return@forEach
+                    if (!page.startsWith("$REPO/releases/tag/")) return@forEach
+                    val hasApk = release.rows("assets").any { isAndroidAsset(it.s("name")) }
+                    if (hasApk && newerVersion(version, latest)) {
+                        latest = version
+                        link = page
                     }
                 }
             if (link.isEmpty()) null else latest to link

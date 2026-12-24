@@ -98,7 +98,7 @@ fun Play(big: Boolean) {
         contentAlignment = Alignment.Center,
     ) {
         if (big && Deck.loading)
-            CircularProgressIndicator(Modifier.size(25.dp), color = if (big) Color.Black else W)
+            OrbitLoader(Modifier.size(25.dp), if (big) Color.Black else W)
         else
             Crossfade(icon, animationSpec = tween(speed)) {
                 Icon(
@@ -539,6 +539,21 @@ fun withGaps(rows: List<Line>): List<Line> = buildList {
     }
 }
 
+fun estimateTiming(rows: List<Line>, durationMs: Long): List<Line> {
+    if (rows.size < 2 || rows.first().start >= 0 || durationMs <= 0) return rows
+    val weights = rows.map { max(1f, it.text.length.toFloat()) + 3f }
+    val total = weights.sum()
+    val startMs = (durationMs * 0.035).toLong().coerceAtMost(5000)
+    val endMs = (durationMs * 0.965).toLong()
+    var acc = 0f
+    return rows.mapIndexed { i, line ->
+        val from = startMs + ((endMs - startMs) * acc / total).toLong()
+        acc += weights[i]
+        val to = startMs + ((endMs - startMs) * acc / total).toLong()
+        Line(line.text, from, to, line.gap, line.marks)
+    }
+}
+
 val sources = listOf("Авто", "VK", "LRCLIB", "NetEase", "QQ Music", "Genius", "Lyrics.ovh")
 
 @Composable
@@ -558,7 +573,7 @@ fun Lyrics(t: Song) {
         found = ""
         try {
             if (raw.isBlank() && source <= 1 && !t.local) {
-                val data = runCatching { m.request("lyrics", "key" to t.key) }.getOrNull()
+                val data = runCatching { m.request("lyrics", "key" to t.ref) }.getOrNull()
                 if (data != null) {
                     val timed =
                         data
@@ -570,7 +585,12 @@ fun Lyrics(t: Song) {
                     val text = data.optJSONArray("text")
                     rows =
                         if (timed.size >= 2) withGaps(splitLyricLines(timed))
-                        else List(text?.length() ?: 0) { Line(text!!.optString(it), -1) }
+                        else
+                            estimateTiming(
+                                List(text?.length() ?: 0) { Line(text!!.optString(it), -1) }
+                                    .filter { it.text.isNotBlank() },
+                                t.duration * 1000L,
+                            )
                     if (rows.isNotEmpty()) found = "VK"
                     if (timed.size >= 2 || source == 1) return@LaunchedEffect
                 }
@@ -612,7 +632,7 @@ fun Lyrics(t: Song) {
                     .filter { it.text.isNotBlank() }
             rows =
                 if (cues.count { it.start >= 0 } > 1) withGaps(splitLyricLines(cues.filter { it.start >= 0 }))
-                else cues
+                else estimateTiming(cues, t.duration * 1000L)
         } catch (_: ApiError) {} finally {
             busy = false
         }
@@ -680,7 +700,7 @@ fun Lyrics(t: Song) {
         }
         if (rows.isEmpty())
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (busy) CircularProgressIndicator() else T("Текст не найден", color = dim)
+                if (busy) OrbitLoader(Modifier.size(34.dp)) else T("Текст не найден", color = dim)
             }
         else
             LazyColumn(
@@ -778,12 +798,15 @@ private fun SingingLine(line: Line, active: Boolean, until: Long, offset: Float,
             textAlign = if (centered) TextAlign.Center else TextAlign.Start,
         )
     val sung = lerp(accent, W, .25f)
-    val highlight = if (glow) Shadow(accent.copy(.35f), Offset.Zero, 5f) else null
+    val highlight = if (glow || active) Shadow(accent.copy(.35f), Offset.Zero, 5f) else null
     Box(Modifier.fillMaxWidth()) {
         Text(
             line.text,
             Modifier.fillMaxWidth(),
-            color = if (follow) W.copy(.42f) else W,
+            color =
+                if (follow) W.copy(.42f)
+                else if (active) sung
+                else W,
             style = style.copy(shadow = if (!follow) highlight else null),
             onTextLayout = { layout = it },
         )

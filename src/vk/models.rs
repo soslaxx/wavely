@@ -343,10 +343,18 @@ impl VkArtist {
         Some(Self {
             id,
             name,
-            photo_url: pick_photo(v.get("photo").unwrap_or(&Value::Null)),
+            photo_url: pick_photo(v.get("photo").unwrap_or(&Value::Null))
+                .or_else(|| pick_photo(v.get("photo_url").unwrap_or(&Value::Null))),
             is_followed: val_bool(v, "is_followed"),
             can_follow: val_bool(v, "can_follow"),
-            bio: val_str(v, "bio"),
+            bio: {
+                let bio = val_str(v, "bio");
+                if bio.is_empty() {
+                    val_str(v, "about")
+                } else {
+                    bio
+                }
+            },
         })
     }
 }
@@ -502,6 +510,11 @@ impl VkFeed {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(VkArtist::from_json).collect())
             .unwrap_or_default();
+        if let Some(artist) = resp.get("artist").and_then(VkArtist::from_json)
+            && !artists.iter().any(|a| a.id == artist.id)
+        {
+            artists.push(artist);
+        }
         for audio in resp
             .get("audios")
             .or_else(|| resp.get("items"))
@@ -585,6 +598,26 @@ impl VkFeed {
                     }
                 }
             }
+        }
+        if let Some(list) = resp.get("sections").and_then(Value::as_array) {
+            for s in list {
+                let id = val_str(s, "id");
+                if !id.is_empty() && !sections.iter().any(|x| x.id == id) {
+                    sections.push(VkSectionRef {
+                        id,
+                        title: val_str(s, "title"),
+                        url: val_str(s, "url"),
+                    });
+                }
+            }
+        }
+        if default_section.is_none() {
+            default_section = resp
+                .get("default_section")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| sections.first().map(|s| s.id.clone()));
         }
         let next_from = resp
             .get("section")
@@ -671,9 +704,16 @@ fn parse_block(
     let block_playlists = val_str_vec(b, "playlists_ids")
         .into_iter()
         .filter_map(|id| {
+            let mut parts = id.split('_');
+            let owner = parts.next().and_then(|s| s.parse::<i64>().ok());
+            let pid = parts.next().and_then(|s| s.parse::<i64>().ok());
             playlists
                 .iter()
-                .find(|p| p.id.to_string() == id || format!("{}_{}", p.owner_id, p.id) == id)
+                .find(|p| {
+                    p.id.to_string() == id
+                        || format!("{}_{}", p.owner_id, p.id) == id
+                        || (Some(p.owner_id) == owner && Some(p.id) == pid)
+                })
                 .cloned()
         })
         .collect();
@@ -691,7 +731,21 @@ fn parse_block(
             })
             .collect()
     } else {
-        Vec::new()
+        val_str_vec(b, "albums_ids")
+            .into_iter()
+            .filter_map(|id| {
+                let mut parts = id.split('_');
+                let owner = parts.next().and_then(|s| s.parse::<i64>().ok());
+                let album = parts.next().and_then(|s| s.parse::<i64>().ok());
+                albums
+                    .iter()
+                    .find(|a| {
+                        a.id.to_string() == id
+                            || (Some(a.owner_id) == owner && Some(a.id) == album)
+                    })
+                    .cloned()
+            })
+            .collect()
     };
     let block_mixes = val_str_vec(b, "audio_stream_mixes_ids")
         .into_iter()
@@ -757,16 +811,15 @@ pub struct VkLyricTimestamp {
 
 impl VkLyrics {
     pub fn from_json(resp: &Value) -> Option<Self> {
-        let info = resp.get("lyrics")?;
-        let text: Vec<String> = info
-            .get("text")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let info = resp.get("lyrics").unwrap_or(resp);
+        let text: Vec<String> = match info.get("text") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect(),
+            Some(Value::String(s)) => s.lines().map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
         let timestamps: Vec<VkLyricTimestamp> = info
             .get("timestamps")
             .and_then(Value::as_array)

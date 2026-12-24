@@ -10,7 +10,9 @@ pub mod client;
 pub mod models;
 pub mod service;
 
-pub use auth::{AuthApi, QrAuthCode, QrPoll, TokenBundle, TokenOutcome, ValidateAccount};
+pub use auth::{
+    AuthApi, QrAuthCode, QrPoll, TokenBundle, TokenOutcome, ValidateAccount, VerificationMethod,
+};
 pub use client::{VkClient, VkError};
 pub use models::*;
 pub use service::VkMusic;
@@ -23,6 +25,22 @@ pub const CLIENT_SECRET: &str = "hHbZxrka2uZ6jB1inYsH";
 pub const API_VERSION: &str = "5.291";
 /// API version used by the VK ID QR web flow.
 pub const QR_API_VERSION: &str = "5.280";
+/// Headers sent with Android-app auth requests (mirrors the official client).
+pub const ANDROID_AUTH_HEADERS: [(&str, &str); 10] = [
+    ("X-VK-Android-Client", "new"),
+    ("Referer", "https://id.vk.ru/"),
+    ("Origin", "https://id.vk.ru"),
+    ("Sec-Fetch-Mode", "cors"),
+    ("Sec-Fetch-Dest", "empty"),
+    ("Sec-Fetch-Site", "same-site"),
+    ("Sec-Ch-Ua-Platform", "\"Android\""),
+    ("Sec-Ch-Ua-Mobile", "?1"),
+    (
+        "Sec-Ch-Ua",
+        "\"Chromium\";v=\"122\", \"Not(A:Brand\";v=\"24\", \"Android WebView\";v=\"122\"",
+    ),
+    ("X-Quic", "1"),
+];
 /// Build identification of the official VK Android application.
 pub const APP_VERSION: &str = "8.154-99999";
 /// User-Agent of the official VK Android application.

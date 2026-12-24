@@ -267,7 +267,7 @@ impl App {
             if !self.providers.requested_vk
                 && let Some(src) = self.cat.tracks[id].source.as_ref()
             {
-                self.backend.load_lyrics(id, src.key.clone());
+                self.backend.load_lyrics(id, src.lyrics_key());
                 self.providers.requested_vk = true;
             }
             return r;
@@ -323,7 +323,7 @@ impl App {
             } else if vk.is_empty()
                 && let Some(src) = self.cat.tracks[id].source.as_ref()
             {
-                self.backend.load_lyrics(id, src.key.clone());
+                self.backend.load_lyrics(id, src.lyrics_key());
             }
         }
         r.with_min_y(r.top() + 40.)

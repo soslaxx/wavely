@@ -186,6 +186,9 @@ impl App {
         if self.review.is_some() {
             return;
         }
+        if crate::instance::take_show_request() {
+            self.restore_tray(c);
+        }
         if self.desktop.eq != self.s.settings.eq {
             self.desktop.eq = self.s.settings.eq;
             self.backend.engine.equalizer(self.desktop.eq);
@@ -253,32 +256,148 @@ impl App {
             return;
         }
         let mut result = 0;
-        let modal = eframe::egui::Modal::new(Id::new("desktop-actions")).show(c, |u| {
-            u.set_min_width(340.);
-            let (title, yes, no) = if pending.is_some() {
-                ("Сохранить настройки?", "Сохранить", "Не сохранять")
-            } else if self.desktop.reset {
-                ("Вернуть настройки по умолчанию?", "Сбросить", "")
-            } else {
-                ("При закрытии Wavely", "Свернуть в трей", "Выйти")
-            };
-            u.heading(title);
-            if self.desktop.prompt {
-                u.label("Выбор можно изменить в общих настройках.");
-            }
-            u.add_space(16.);
-            u.horizontal(|u| {
-                if u.button(yes).clicked() {
-                    result = 1;
-                }
-                if !no.is_empty() && u.button(no).clicked() {
-                    result = 2;
-                }
-                if u.button("Отмена").clicked() {
-                    result = 3;
+        let prompt = pending.is_none() && !self.desktop.reset;
+        let modal = Modal::new(Id::new("desktop-actions"))
+            .frame(Frame::NONE)
+            .backdrop_color(black(162))
+            .show(c, |u| {
+                let h = if prompt { 258. } else { 202. };
+                let r = u.allocate_space(vec2(444., h)).1;
+                fill(u, r, 18., PANEL);
+                line(u, r, 18., glass(25));
+                let x = r.left() + 24.;
+                let y = r.top() + 36.;
+                let col = accent(u);
+                let (title, detail, glyph) = if pending.is_some() {
+                    (
+                        "Сохранить настройки?",
+                        "Изменения ещё не записаны на диск",
+                        "settings",
+                    )
+                } else if self.desktop.reset {
+                    (
+                        "Вернуть настройки по умолчанию?",
+                        "Все параметры вернутся к исходным",
+                        "refresh-cw",
+                    )
+                } else {
+                    (
+                        "При закрытии Wavely",
+                        "Выбор можно изменить в общих настройках",
+                        "minimize-2",
+                    )
+                };
+                icon(u, x + 11., y, 22., glyph, col);
+                fit(
+                    u,
+                    rect(x + 34., y - 18., 344., 36.),
+                    title,
+                    22.,
+                    true,
+                    WHITE,
+                );
+                fit(u, rect(x, y + 21., 396., 28.), detail, 14., false, MUTED);
+                let close = btn(u, r.right() - 30., y, "x", "Закрыть", MUTED, 18.);
+                if prompt {
+                    let card_w = 190.;
+                    let card_h = 78.;
+                    let top = y + 54.;
+                    for (i, (ic, label, sub, value)) in [
+                        (
+                            "minimize-2",
+                            "Свернуть в трей",
+                            "Wavely останется в фоне",
+                            1,
+                        ),
+                        ("x", "Выйти из Wavely", "Полностью закрыть приложение", 2),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let cr = rect(x + i as f32 * (card_w + 16.), top, card_w, card_h);
+                        let a = hit(u, cr);
+                        let v = hover(u, &a);
+                        fill(u, cr, 14., CARD);
+                        fill(u, cr, 14., glass((v * 18.) as u8));
+                        line(u, cr, 14., if a.hovered() { col } else { glass(25) });
+                        icon(
+                            u,
+                            cr.left() + 24.,
+                            cr.top() + 26.,
+                            18.,
+                            ic,
+                            if a.hovered() { col } else { WHITE },
+                        );
+                        fit(
+                            u,
+                            rect(cr.left() + 42., cr.top() + 13., card_w - 52., 24.),
+                            label,
+                            14.5,
+                            true,
+                            WHITE,
+                        );
+                        fit(
+                            u,
+                            rect(cr.left() + 14., cr.top() + 46., card_w - 28., 20.),
+                            sub,
+                            11.5,
+                            false,
+                            MUTED,
+                        );
+                        if a.clicked() {
+                            result = *value;
+                        }
+                    }
+                    if chip(
+                        u,
+                        rect(x, top + card_h + 14., 396., 36.),
+                        "",
+                        "Отмена",
+                        glass(12),
+                        WHITE,
+                    ) {
+                        result = 3;
+                    }
+                    if close {
+                        result = 3;
+                    }
+                } else {
+                    let top = y + 62.;
+                    let (yes, no) = if pending.is_some() {
+                        ("Сохранить", "Не сохранять")
+                    } else {
+                        ("Сбросить", "")
+                    };
+                    if chip(
+                        u,
+                        rect(x, top, if no.is_empty() { 396. } else { 190. }, 42.),
+                        "",
+                        yes,
+                        col,
+                        Color32::from_rgb(10, 12, 16),
+                    ) {
+                        result = 1;
+                    }
+                    if !no.is_empty()
+                        && chip(u, rect(x + 204., top, 192., 42.), "", no, glass(15), WHITE)
+                    {
+                        result = 2;
+                    }
+                    if chip(
+                        u,
+                        rect(x, top + 54., 396., 36.),
+                        "",
+                        "Отмена",
+                        glass(12),
+                        WHITE,
+                    ) {
+                        result = 3;
+                    }
+                    if close {
+                        result = 3;
+                    }
                 }
             });
-        });
         if result == 0 && modal.should_close() {
             result = 3;
         }

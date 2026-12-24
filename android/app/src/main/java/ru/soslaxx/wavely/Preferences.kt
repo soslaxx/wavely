@@ -76,6 +76,28 @@ fun Adjust(
 }
 
 @Composable
+fun SettingsSection(title: String, subtitle: String = "") {
+    Column(Modifier.padding(top = 22.dp, bottom = 4.dp)) {
+        Row(
+            Modifier.padding(horizontal = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(width = 4.dp, height = 18.dp).background(accent, pill))
+            Spacer(Modifier.width(10.dp))
+            T(title, 20, true)
+        }
+        if (subtitle.isNotEmpty())
+            T(
+                subtitle,
+                13,
+                color = dim,
+                m = Modifier.padding(horizontal = 18.dp).padding(top = 4.dp),
+                lines = 2,
+            )
+    }
+}
+
+@Composable
 fun Settings() {
     val m = M
     val c = LocalContext.current
@@ -91,8 +113,7 @@ fun Settings() {
         }
     LazyColumn(contentPadding = PaddingValues(bottom = 32.dp)) {
         item {
-            Header("Оформление")
-            GroupRow(I.RestartAlt, "Сбросить настройки") { m.reset = true }
+            SettingsSection("Оформление", "Тема, цвета и форма интерфейса")
             Row(
                 Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -147,12 +168,16 @@ fun Settings() {
             Adjust("waveSpeed", "Скорость волны", 1f, 0.3f..2f)
             Toggle("showDuration", "Длительность в списке")
             Toggle("miniNext", "Следующий трек в мини-плеере", true)
-            Header("Воспроизведение")
+        }
+        item {
+            SettingsSection("Воспроизведение", "Звук, скорость и таймеры")
             GroupRow(I.Equalizer, "Эквалайзер") { m.modal = "eq" }
             GroupRow(I.Bedtime, "Таймер сна") { m.modal = "timer" }
             Adjust("speed", "Скорость трека", 1f, 0.5f..2f) { Deck.engine?.setPlaybackSpeed(it) }
             Toggle("remaining", "Показывать оставшееся время")
-            Header("Текст песен")
+        }
+        item {
+            SettingsSection("Текст песен", "Подсветка, размер и источники текста")
             Toggle("glow", "Свечение активной строки")
             Toggle("lyricsCenter", "Текст по центру", false)
             Adjust("lyricsFocus", "Высота активной строки", 0.36f, 0.15f..0.65f)
@@ -167,14 +192,18 @@ fun Settings() {
                 lines = 4,
             )
             Adjust("lyricsSize", "Размер шрифта", 25f, 16f..38f)
-            Header("Управление")
+        }
+        item {
+            SettingsSection("Аккаунт и данные", "Аккаунты, история, загрузки и журнал")
             GroupRow(I.ManageAccounts, "Аккаунты") { m.modal = "accounts" }
             GroupRow(I.History, "Очистить историю на устройстве") { m.modal = "history" }
             GroupRow(I.Download, "Скачанное", "${m.offline.size} треков") { m.go("Скачанное") }
             Toggle("log", "Журнал плеера", false) { Deck.event("start") }
             if (m.flag("log", false))
                 GroupRow(I.FileUpload, "Экспортировать журнал") { export.launch("Wavely.txt") }
-            Header("О приложении")
+        }
+        item {
+            SettingsSection("Обновления и о приложении", "Версия, обновления и связь с разработчиком")
             GroupRow(
                 I.Language,
                 "Wavely  ·  Android ${BuildConfig.VERSION_NAME}",
@@ -195,6 +224,17 @@ fun Settings() {
             GroupRow(I.Send, "Telegram", "@soslaxx") { c.open("https://t.me/soslaxx") }
             GroupRow(I.Person, "ВКонтакте", "vk.ru/soslaxx") { c.open("https://vk.ru/soslaxx") }
             GroupRow(I.Public, "Сайт разработчика", "soslaxx.xyz") { c.open("https://soslaxx.xyz") }
+        }
+        item {
+            SettingsSection("Сброс", "Вернуть Wavely к исходным настройкам")
+            GroupRow(I.RestartAlt, "Сбросить настройки") { m.reset = true }
+            T(
+                "Wavely — твой музыкальный космос",
+                13,
+                color = dim,
+                center = true,
+                m = Modifier.fillMaxWidth().padding(24.dp),
+            )
         }
     }
 }

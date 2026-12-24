@@ -26,8 +26,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
-import com.google.zxing.*
-import com.google.zxing.qrcode.QRCodeWriter
 import kotlin.math.*
 import kotlinx.coroutines.*
 import org.json.*
@@ -141,8 +139,10 @@ fun Login() {
                 try {
                     suspend fun call(name: String) = m.api.fetch(0, name, data)
                     if (qr) {
-                        step = "qr"
+                        step = "vk"
                         data = call("qr")
+                        val url = data.s("url")
+                        if (url.isNotEmpty()) context.open(url)
                         repeat(95) {
                             delay(1800)
                             val r = call("poll")
@@ -150,21 +150,40 @@ fun Login() {
                                 m.connect(r)
                                 return@launch
                             }
-                            if (r.optBoolean("scanned")) status = "Подтвердите вход в VK"
+                            if (r.optBoolean("scanned"))
+                                status = "Код отправлен. Введите код, показанный на телефоне"
                         }
-                        status = "Время истекло. Обновите код."
+                        status = "Время истекло. Обновите ссылку."
                     } else {
                         when (step) {
                             "phone" -> {
+                                if (phone.trim().isEmpty()) {
+                                    status = "Введите телефон или почту"
+                                    return@launch
+                                }
+                                data.put("phone", phone.trim())
                                 data = call("phone").put("phone", phone.trim())
                                 val method = data.s("next")
                                 if (method in listOf("sms", "push", "callreset")) {
                                     data.put("method", method)
+                                    data.put("grant", "phone_confirmation_sid")
                                     val r = call("otp")
                                     if (r.s("sid") != "") data.put("sid", r.s("sid"))
                                     step = "otp"
                                     status = r.s("info")
-                                } else step = "password"
+                                } else if (method in listOf("email", "codegen", "reserve_code")) {
+                                    data.put("method", method)
+                                    data.put("grant", "phone_confirmation_sid")
+                                    step = "otp"
+                                    status = ""
+                                } else if (method == "passkey") {
+                                    status =
+                                        "Для этого аккаунта доступен только вход по ключу доступа. Используйте вход через VK."
+                                    step = "start"
+                                } else {
+                                    data.put("grant", "password")
+                                    step = "password"
+                                }
                                 return@launch
                             }
                             "otp" -> {
@@ -173,12 +192,25 @@ fun Login() {
                                 data.remove("code")
                                 code = ""
                                 if (r.s("sid") != "") data.put("sid", r.s("sid"))
-                                if (!r.optBoolean("skip")) {
+                                if (!r.optBoolean("exist", true)) {
+                                    status = "Не удалось подтвердить вход. Попробуйте ещё раз"
+                                    return@launch
+                                }
+                                if (r.optBoolean("skip")) {
+                                    data.put("grant", "without_password")
+                                } else {
+                                    data.put("grant", "phone_confirmation_sid")
                                     step = "password"
                                     return@launch
                                 }
                             }
-                            "password" -> data.put("pass", pass)
+                            "password" -> {
+                                if (pass.isEmpty()) {
+                                    status = "Введите пароль"
+                                    return@launch
+                                }
+                                data.put("pass", pass)
+                            }
                             "two" -> data.put("code", code)
                         }
                         val r = call("token")
@@ -246,52 +278,43 @@ fun Login() {
                             step = "phone"
                         }
                         Chip(
-                            "Войти по QR-коду",
-                            I.QrCode,
+                            "Войти через VK",
+                            I.Login,
                             mod = Modifier.fillMaxWidth().height(54.dp),
                         ) {
                             submit(true)
                         }
                         if (m.uid != 0L) TextButton({ m.login = false }) { T("Вернуться") }
                         else TextButton({ m.choose(-1) }) { T("Музыка на устройстве", color = dim) }
-                    } else if (s == "qr") {
+                    } else if (s == "vk") {
                         val url = data.s("url")
                         if (url != "") {
-                            val img =
-                                remember(url) {
-                                    val matrix =
-                                        QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, 600, 600)
-                                    Bitmap.createBitmap(
-                                            IntArray(360000) {
-                                                if (matrix[it % 600, it / 600])
-                                                    android.graphics.Color.BLACK
-                                                else -1
-                                            },
-                                            600,
-                                            600,
-                                            Bitmap.Config.ARGB_8888,
-                                        )
-                                        .asImageBitmap()
-                                }
-                            Image(img, "QR", Modifier.size(216.dp).clip(round(15)))
-                            TextButton({
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                }
-                            }) { T("Перейти по ссылке", color = accent) }
-                            T("Отсканируйте код в приложении VK", 14, center = true, lines = 2)
-                            Field(code, "Код подтверждения, если запрошен") { code = it }
+                            T(
+                                "Открыли VK в браузере. Войдите в аккаунт и введите код, который появится на экране.",
+                                14,
+                                color = dim,
+                                center = true,
+                                lines = 4,
+                            )
+                            Chip("Открыть VK ещё раз", I.OpenInBrowser) { context.open(url) }
+                            Field(code, "Код подтверждения") { code = it }
                             if (code.length >= 4)
                                 TextButton({
                                     if (!checkingCode) scope.launch {
                                         checkingCode = true
                                         try {
-                                            m.api.fetch(
-                                                0,
-                                                "qrCode",
-                                                J(data.toString()).put("code", code),
-                                            )
-                                            code = ""
+                                            val r =
+                                                m.api.fetch(
+                                                    0,
+                                                    "qrCode",
+                                                    J(data.toString()).put("code", code),
+                                                )
+                                            if (r.optBoolean("ok")) {
+                                                code = ""
+                                                status = "Код принят. Завершаем вход…"
+                                            } else {
+                                                status = "Неверный код. Попробуйте ещё раз"
+                                            }
                                         } catch (e: Exception) {
                                             status = e.hint()
                                         } finally {
@@ -299,15 +322,21 @@ fun Login() {
                                         }
                                     }
                                 }) {
-                                    if (checkingCode) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                    if (checkingCode) OrbitLoader(Modifier.size(20.dp))
                                     else T("Подтвердить")
                                 }
-                        } else if (busy) CircularProgressIndicator()
-                        if (!busy) Chip("Обновить код") { submit(true) }
+                        } else if (busy) OrbitLoader(Modifier.size(44.dp))
+                        if (!busy) Chip("Обновить ссылку") { submit(true) }
                     } else {
                         when (s) {
                             "phone" -> {
-                                T("Вход по номеру может не сработать. Рекомендуем вход по QR-коду.", 14, color = dim, lines = 4)
+                                T(
+                                    "Код подтверждения прилетит в SMS, push или на почту",
+                                    14,
+                                    color = dim,
+                                    lines = 4,
+                                    center = true,
+                                )
                                 Field(phone, "Телефон или почта") { phone = it }
                             }
                             "password" -> Field(pass, "Пароль", true) { pass = it }

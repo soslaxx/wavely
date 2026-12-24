@@ -766,7 +766,7 @@ impl App {
     }
     pub(super) fn cards(&mut self, u: &mut Ui, items: Vec<Page>, book: bool, key: usize) {
         if items.is_empty() {
-            empty(u, "Здесь пока пусто");
+            empty(u, "Здесь пока пусто, как в открытом космосе");
             return;
         }
         let n = columns(u);
@@ -972,7 +972,7 @@ impl App {
             vec![]
         };
         if ids.is_empty() && pages.is_empty() {
-            empty(u, "Ничего не найдено. Попробуйте другое название");
+            empty(u, "Ничего не найдено — попробуйте другую орбиту поиска");
             return;
         }
         if u.input(|i| i.key_pressed(Key::ArrowDown)) {
@@ -1088,14 +1088,14 @@ impl App {
         }
         if self.search_tab == 5 {
             if self.search_pending_at.is_some() || self.last_query != self.s.query {
-                heading(u, "Ищем клипы…");
+                loading(u, "Ищем клипы…", 120.);
                 return;
             }
             self.section_rows(u, format!("clips:{q}"));
             return;
         }
         if self.search_loading || self.search_pending_at.is_some() {
-            heading(u, "Ищем в VK Музыке…");
+            loading(u, "Ищем в VK Музыке…", 120.);
             return;
         }
         if let Some(err) = self.search_error.clone() {
@@ -1161,7 +1161,7 @@ impl App {
         };
         if ids.is_empty() && pages.is_empty() {
             if clips.is_empty() {
-                empty(u, "Ничего не найдено. Попробуйте другое название");
+                empty(u, "Ничего не найдено — попробуйте другую орбиту поиска");
             } else {
                 self.video_grid(u, &clips);
             }

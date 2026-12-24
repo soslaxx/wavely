@@ -393,8 +393,75 @@ pub fn heading(u: &mut Ui, t: &str) {
 }
 pub fn empty(u: &mut Ui, t: &str) {
     let r = block(u, 150.);
-    icon(u, r.center().x, r.center().y - 24., 34., "music", DIM);
+    let c = pos2(r.center().x, r.center().y - 24.);
+    let p = u.painter();
+    p.circle_stroke(c, 34., Stroke::new(1.0, glass(22)));
+    p.circle_stroke(c, 50., Stroke::new(1.0, glass(12)));
+    let now = u.input(|i| i.time) as f32;
+    for (i, (ox, oy, s)) in [
+        (-44_f32, -18_f32, 1.8_f32),
+        (38., -30., 1.4),
+        (46., 16., 1.6),
+        (-30., 26., 1.2),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tw = 0.35 + 0.65 * ((now * 1.1 + i as f32 * 1.9).sin() * 0.5 + 0.5);
+        p.circle_filled(c + vec2(*ox, *oy), *s, WHITE.gamma_multiply(tw * 0.6));
+    }
+    icon(u, c.x, c.y, 34., "music", DIM);
     mid(u, r.center().x, r.center().y + 22., t, 17., true, MUTED);
+}
+
+/// Animated cosmic loader: a pulsing star with orbiting planets and twinkling stars.
+pub fn orbit_loader(u: &Ui, center: Pos2, radius: f32) {
+    let now = u.input(|i| i.time) as f32;
+    let p = u.painter();
+    let col = accent(u);
+    p.circle_stroke(center, radius, Stroke::new(1.0, glass(26)));
+    p.circle_stroke(center, radius * 0.58, Stroke::new(1.0, glass(18)));
+    let pulse = 0.8 + 0.2 * (now * 2.6).sin();
+    p.circle_filled(center, radius * 0.42, col.gamma_multiply(0.10));
+    p.circle_filled(center, radius * 0.22 * pulse, col.gamma_multiply(0.95));
+    p.circle_filled(center, radius * 0.10, WHITE.gamma_multiply(0.9));
+    for (i, (speed, phase, size, orbit)) in [
+        (1.9_f32, 0.0_f32, 0.15_f32, 1.0_f32),
+        (-1.35, 2.1, 0.10, 0.58),
+        (0.95, 4.3, 0.075, 1.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let angle = now * speed + phase;
+        let pos = center + Vec2::angled(angle) * radius * *orbit;
+        let twinkle = 0.55 + 0.45 * ((now * 1.8 + i as f32 * 1.7).sin() * 0.5 + 0.5);
+        p.circle_filled(pos, radius * size * 2.4, col.gamma_multiply(0.10 * twinkle));
+        p.circle_filled(pos, radius * size, col.gamma_multiply(twinkle));
+    }
+    for (i, (ox, oy, s)) in [
+        (-0.9_f32, -0.7_f32, 0.045_f32),
+        (0.8, -0.85, 0.035),
+        (0.95, 0.55, 0.04),
+        (-0.75, 0.8, 0.03),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tw = 0.35 + 0.65 * ((now * 1.3 + i as f32 * 2.1).sin() * 0.5 + 0.5);
+        p.circle_filled(
+            center + vec2(ox * radius, oy * radius),
+            radius * s,
+            WHITE.gamma_multiply(tw * 0.8),
+        );
+    }
+}
+
+pub fn loading(u: &mut Ui, text: &str, height: f32) {
+    let r = block(u, height);
+    let cx = r.center().x;
+    orbit_loader(u, pos2(cx, r.center().y - 18.), 21.);
+    mid(u, cx, r.center().y + 24., text, 14., false, MUTED);
 }
 
 pub fn gradient(u: &Ui, r: Rect, a: Color32, b: Color32) {

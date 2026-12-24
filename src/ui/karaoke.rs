@@ -336,20 +336,19 @@ impl App {
             let loading = self.real
                 && !self.s.lyrics.contains_key(&id)
                 && self.cat.tracks.get(id).is_some_and(|t| t.source.is_some());
-            mid(
-                u,
-                x,
-                r.center().y - 10.,
-                if loading {
-                    "Загружаем текст песни…"
-                } else {
-                    "Для этого трека пока нет текста"
-                },
-                17.,
-                true,
-                WHITE,
-            );
-            if !loading {
+            if loading {
+                orbit_loader(u, pos2(x, r.center().y - 34.), 20.);
+                mid(u, x, r.center().y + 8., "Загружаем текст песни…", 17., true, WHITE);
+            } else {
+                mid(
+                    u,
+                    x,
+                    r.center().y - 10.,
+                    "Для этого трека пока нет текста",
+                    17.,
+                    true,
+                    WHITE,
+                );
                 mid(
                     u,
                     x,

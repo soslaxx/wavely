@@ -156,7 +156,7 @@ impl Mix {
     }
     pub fn show(&mut self, u: &mut Ui, b: &crate::backend::Backend) {
         if self.waiting {
-            heading(u, "Загружаем настройки…");
+            loading(u, "Загружаем настройки…", 120.);
             return;
         }
         if let Some(e) = &self.error {
@@ -352,7 +352,7 @@ impl App {
             self.catalog_rails(u, blocks);
         }
         if self.browse.pending.contains(&id) {
-            heading(u, "Загружаем раздел…");
+            loading(u, "Загружаем раздел…", 120.);
             return;
         }
         let error = self.browse.errors.get(&id);
@@ -376,7 +376,7 @@ impl App {
             )
         } else if let Some((rows, _)) = self.browse.loaded.get(&id) {
             if rows.is_empty() {
-                empty(u, "В этом разделе пока нет музыки")
+                empty(u, "В этом разделе пока тихо — как в открытом космосе")
             }
             false
         } else {

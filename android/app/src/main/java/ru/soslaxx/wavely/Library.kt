@@ -95,8 +95,7 @@ fun Hero(small: Boolean = false) {
                     .clickable { if (isMix) Deck.toggle() else m.mix() },
                 contentAlignment = Alignment.Center,
             ) {
-                if (m.loading["mix"] == true)
-                    CircularProgressIndicator(Modifier.size(25.dp), color = Color.Black)
+                if (m.loading["mix"] == true) OrbitLoader(Modifier.size(25.dp), Color.Black)
                 else
                     Icon(
                         if (isMix && Deck.playing) I.Pause else I.PlayArrow,
@@ -227,6 +226,7 @@ fun LazyListScope.feedBlocks(
     artist: Boolean = false,
     onlyArtists: Boolean? = null,
     category: String? = null,
+    feed: String = m.page,
 ) {
     val blocks = f.rows("blocks").ifEmpty { listOf(f) }
     val audios = f.songs().ifEmpty { blocks.flatMap { it.songs() }.distinctBy { it.key } }
@@ -245,6 +245,20 @@ fun LazyListScope.feedBlocks(
         item { Rail("Из моей музыки", local) }
     }
     val allBlocks = if (blocks.firstOrNull() === f) blocks else blocks + f
+    val moreShown = hashSetOf<String>()
+    fun LazyListScope.more(b: J) {
+        val bid = b.s("id")
+        if (bid.isEmpty() || b.s("next_from").isEmpty() || !moreShown.add(bid)) return
+        item(key = "more:$bid") {
+            Box(
+                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (m.loading["more:$bid"] == true) OrbitLoader(Modifier.size(26.dp))
+                else Chip("Показать ещё", I.ExpandMore) { m.moreBlock(feed, bid) }
+            }
+        }
+    }
     for (k in listOf("artists", "playlists", "albums", "mixes", "links", "audios", "videos")) {
         if (category != null && k != category) continue
         if (onlyArtists != null && (k == "artists") != onlyArtists) continue
@@ -291,7 +305,7 @@ fun LazyListScope.feedBlocks(
                     }
                 }
             } else if (k == "audios") {
-                if (!artist || b !== f)
+                if (!artist || b !== f) {
                     item {
                         val bid = b.s("id")
                         Rail(
@@ -309,7 +323,9 @@ fun LazyListScope.feedBlocks(
                             else null,
                         )
                     }
-            } else
+                    more(b)
+                }
+            } else {
                 item {
                     Header(title)
                     LazyRow(
@@ -341,6 +357,8 @@ fun LazyListScope.feedBlocks(
                         }
                     }
                 }
+                more(b)
+            }
         }
     }
 }
@@ -476,7 +494,10 @@ fun Page(page: String) {
                 m.browse(tabs[it].s("id"))
             }
         }
-        if (!home && m.loading[section] == true) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (!home && m.loading[section] == true)
+            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                OrbitLoader(Modifier.size(28.dp))
+            }
         when (page) {
             "Настройки" -> Settings()
             "Плейлисты",
@@ -508,7 +529,7 @@ fun Page(page: String) {
                                                 m.go("Мои треки")
                                             }
                                         }
-                                    "Каталог VK" -> feedBlocks(m, m.home, ctx)
+                                    "Каталог VK" -> feedBlocks(m, m.home, ctx, feed = section)
                                     "Для вас",
                                     "Популярное" ->
                                         item {
@@ -755,7 +776,7 @@ fun Page(page: String) {
                                         }
                                 }
                             }
-                        if (search) feedBlocks(m, f, ctx, onlyArtists = true)
+                        if (search) feedBlocks(m, f, ctx, onlyArtists = true, feed = section)
                         if (songs.isNotEmpty() || page == "Мои треки") {
                             item {
                                 Column(
@@ -838,9 +859,16 @@ fun Page(page: String) {
                                 }
                         }
                         if (album == null && page != "Все треки" && (songs.isEmpty() || search))
-                            feedBlocks(m, f, ctx, artist, if (search) false else null)
+                            feedBlocks(m, f, ctx, artist, if (search) false else null, feed = section)
                         if (songs.isEmpty() && f.length() == 0 && m.loading[page] != true)
-                            item { T("Здесь пока пусто", color = dim, m = Modifier.padding(24.dp)) }
+                            item {
+                                T(
+                                    "Здесь пока пусто, как в открытом космосе",
+                                    color = dim,
+                                    m = Modifier.padding(24.dp),
+                                    lines = 2,
+                                )
+                            }
                     }
                     if (f.s("next_from") != "" && !search && album == null)
                         item {

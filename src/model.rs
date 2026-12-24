@@ -133,6 +133,17 @@ pub struct TrackSource {
     pub date: Option<i64>,
 }
 
+impl TrackSource {
+    /// `audio.getLyrics` expects `owner_id_id_access_key` as `audio_id`.
+    pub fn lyrics_key(&self) -> String {
+        if self.access_key.is_empty() {
+            self.key.clone()
+        } else {
+            format!("{}_{}", self.key, self.access_key)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub title: String,
