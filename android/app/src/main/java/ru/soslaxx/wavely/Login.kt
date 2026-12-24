@@ -322,10 +322,10 @@ fun Login() {
                                         }
                                     }
                                 }) {
-                                    if (checkingCode) OrbitLoader(Modifier.size(20.dp))
+                                    if (checkingCode) M3Loader(20.dp)
                                     else T("Подтвердить")
                                 }
-                        } else if (busy) OrbitLoader(Modifier.size(44.dp))
+                        } else if (busy) M3Loader(44.dp)
                         if (!busy) Chip("Обновить ссылку") { submit(true) }
                     } else {
                         when (s) {

@@ -672,7 +672,7 @@ impl App {
         if let Some(err) = self.s.play.error.clone() {
             fit(v, sub, &err, 13.5, false, RED);
         } else if self.s.play.loading {
-            orbit_loader(v, pos2(x + 8., y + 14.), 8.);
+            m3_loader(v, pos2(x + 8., y + 14.), 8.);
             fit(
                 v,
                 rect(x + 22., y + 3., w - 90., 22.),
@@ -709,7 +709,7 @@ impl App {
                 && !self.s.lyrics.contains_key(&id)
                 && self.cat.tracks.get(id).is_some_and(|t| t.source.is_some());
             if loading {
-                orbit_loader(v, pos2(x + 32., y + 80.), 14.);
+                m3_loader(v, pos2(x + 32., y + 80.), 14.);
                 fit(
                     v,
                     rect(x + 56., y + 50., w - 72., 60.),

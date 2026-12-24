@@ -151,7 +151,7 @@ impl App {
                 );
                 fit(u, rect(x, y + 21., 396., 28.), detail, 14., false, MUTED);
                 if busy {
-                    orbit_loader(u, pos2(r.right() - 44., r.top() + 62.), 18.);
+                    m3_loader(u, pos2(r.right() - 44., r.top() + 62.), 18.);
                     return;
                 }
                 close = btn(u, r.right() - 30., y, "x", "Закрыть", MUTED, 18.);

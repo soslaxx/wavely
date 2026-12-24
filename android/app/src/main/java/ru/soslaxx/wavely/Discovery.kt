@@ -185,7 +185,7 @@ fun GlobalSearch() {
             }
         if (busy)
             Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                OrbitLoader(Modifier.size(28.dp))
+                M3Loader(28.dp)
             }
         val groups = listOf("", "audios", "artists", "albums", "playlists", "", "videos")
         val state = key(query, tab) { rememberLazyListState() }

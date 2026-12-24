@@ -500,7 +500,7 @@ impl App {
         };
         if self.browse.pending.contains(id) {
             let r = block_rect(u);
-            orbit_loader(u, pos2(r.left() + 18., r.center().y), 12.);
+            m3_loader(u, pos2(r.left() + 18., r.center().y), 12.);
             fit(
                 u,
                 rect(r.left() + 40., r.top(), r.width() - 40., r.height()),
@@ -583,7 +583,7 @@ impl App {
                 WHITE,
             );
             if loading && server.is_empty() {
-                orbit_loader(outer, pos2(x + 10., r.top() + 118.), 10.);
+                m3_loader(outer, pos2(x + 10., r.top() + 118.), 10.);
                 label(
                     outer,
                     x + 26.,

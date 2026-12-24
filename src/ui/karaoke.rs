@@ -337,7 +337,7 @@ impl App {
                 && !self.s.lyrics.contains_key(&id)
                 && self.cat.tracks.get(id).is_some_and(|t| t.source.is_some());
             if loading {
-                orbit_loader(u, pos2(x, r.center().y - 34.), 20.);
+                m3_loader(u, pos2(x, r.center().y - 34.), 20.);
                 mid(u, x, r.center().y + 8., "Загружаем текст песни…", 17., true, WHITE);
             } else {
                 mid(

@@ -18,9 +18,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.*
@@ -191,50 +189,15 @@ fun Chip(
 }
 
 @Composable
-fun OrbitLoader(mod: Modifier = Modifier, color: Color = accent) {
-    val transition = rememberInfiniteTransition(label = "orbit")
-    val angle by
-        transition.animateFloat(
-            0f,
-            360f,
-            infiniteRepeatable(tween(2600, easing = LinearEasing)),
-            label = "angle",
-        )
-    val pulse by
-        transition.animateFloat(
-            0.75f,
-            1f,
-            infiniteRepeatable(tween(1200, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-            label = "pulse",
-        )
-    Canvas(mod) {
-        val r = size.minDimension / 2f
-        val c = center
-        drawCircle(color.copy(alpha = 0.16f), r, c, style = Stroke(width = 1.dp.toPx()))
-        drawCircle(
-            color.copy(alpha = 0.10f),
-            r * 0.58f,
-            c,
-            style = Stroke(width = 1.dp.toPx()),
-        )
-        drawCircle(color.copy(alpha = 0.12f), r * 0.42f, c)
-        drawCircle(color, r * 0.20f * pulse, c)
-        drawCircle(Color.White, r * 0.08f, c)
-        val planets =
-            listOf(
-                Triple(1.9f, 0f, 0.14f),
-                Triple(-1.35f, 140f, 0.10f),
-                Triple(0.95f, 250f, 0.075f),
-            )
-        planets.forEachIndexed { i, (speed, phase, dot) ->
-            val a = Math.toRadians((angle * speed + phase).toDouble())
-            val p = Offset(c.x + cos(a).toFloat() * r, c.y + sin(a).toFloat() * r)
-            val orbit = if (i == 1) 0.58f else 1f
-            val pos = Offset(c.x + (p.x - c.x) * orbit, c.y + (p.y - c.y) * orbit)
-            drawCircle(color.copy(alpha = 0.16f), r * dot * 2.4f, pos)
-            drawCircle(color, r * dot, pos)
-        }
-    }
+fun M3Loader(size: Dp, color: Color = accent, mod: Modifier = Modifier) {
+    val stroke = (size.value / 12f).coerceIn(1.5f, 4f).dp
+    CircularProgressIndicator(
+        modifier = mod.size(size),
+        color = color,
+        strokeWidth = stroke,
+        trackColor = color.copy(alpha = 0.16f),
+        strokeCap = StrokeCap.Round,
+    )
 }
 
 @Composable
@@ -243,7 +206,7 @@ fun Loading(text: String = "Загружаем…", mod: Modifier = Modifier) {
         mod.fillMaxWidth().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        OrbitLoader(Modifier.size(46.dp))
+        M3Loader(46.dp)
         Spacer(Modifier.height(10.dp))
         T(text, 14, color = dim)
     }

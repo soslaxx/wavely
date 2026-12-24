@@ -95,7 +95,7 @@ fun Hero(small: Boolean = false) {
                     .clickable { if (isMix) Deck.toggle() else m.mix() },
                 contentAlignment = Alignment.Center,
             ) {
-                if (m.loading["mix"] == true) OrbitLoader(Modifier.size(25.dp), Color.Black)
+                if (m.loading["mix"] == true) M3Loader(25.dp, Color.Black)
                 else
                     Icon(
                         if (isMix && Deck.playing) I.Pause else I.PlayArrow,
@@ -254,7 +254,7 @@ fun LazyListScope.feedBlocks(
                 Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                if (m.loading["more:$bid"] == true) OrbitLoader(Modifier.size(26.dp))
+                if (m.loading["more:$bid"] == true) M3Loader(26.dp)
                 else Chip("Показать ещё", I.ExpandMore) { m.moreBlock(feed, bid) }
             }
         }
@@ -496,7 +496,7 @@ fun Page(page: String) {
         }
         if (!home && m.loading[section] == true)
             Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                OrbitLoader(Modifier.size(28.dp))
+                M3Loader(28.dp)
             }
         when (page) {
             "Настройки" -> Settings()

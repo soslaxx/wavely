@@ -98,7 +98,7 @@ fun Play(big: Boolean) {
         contentAlignment = Alignment.Center,
     ) {
         if (big && Deck.loading)
-            OrbitLoader(Modifier.size(25.dp), if (big) Color.Black else W)
+            M3Loader(25.dp, if (big) Color.Black else W)
         else
             Crossfade(icon, animationSpec = tween(speed)) {
                 Icon(
@@ -700,7 +700,7 @@ fun Lyrics(t: Song) {
         }
         if (rows.isEmpty())
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (busy) OrbitLoader(Modifier.size(34.dp)) else T("Текст не найден", color = dim)
+                if (busy) M3Loader(34.dp) else T("Текст не найден", color = dim)
             }
         else
             LazyColumn(

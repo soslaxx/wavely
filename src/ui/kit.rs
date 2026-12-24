@@ -414,53 +414,70 @@ pub fn empty(u: &mut Ui, t: &str) {
     mid(u, r.center().x, r.center().y + 22., t, 17., true, MUTED);
 }
 
-/// Animated cosmic loader: a pulsing star with orbiting planets and twinkling stars.
-pub fn orbit_loader(u: &Ui, center: Pos2, radius: f32) {
+fn m3_ease(x: f32) -> f32 {
+    let x = x.clamp(0., 1.);
+    let (x1, y1, x2, y2) = (0.4_f32, 0.0_f32, 0.2_f32, 1.0_f32);
+    let mut t = x;
+    for _ in 0..8 {
+        let mt = 1. - t;
+        let bx = 3. * mt * mt * t * x1 + 3. * mt * t * t * x2 + t * t * t;
+        let dx = 3. * mt * mt * x1 + 6. * mt * t * (x2 - x1) + 3. * t * t * (1. - x2);
+        if dx.abs() < 1e-6 {
+            break;
+        }
+        t = (t - (bx - x) / dx).clamp(0., 1.);
+    }
+    let mt = 1. - t;
+    3. * mt * mt * t * y1 + 3. * mt * t * t * y2 + t * t * t
+}
+
+/// Material Design 3 indeterminate circular progress indicator.
+pub fn m3_loader(u: &Ui, center: Pos2, radius: f32) {
     let now = u.input(|i| i.time) as f32;
+    let cycle = 1.332_f32;
+    let phase = now.rem_euclid(cycle);
+    let half = cycle * 0.5;
+    let jump = 290.0_f32;
+    let end = if phase < half {
+        jump * m3_ease(phase / half)
+    } else {
+        jump
+    };
+    let start = if phase < half {
+        0.0
+    } else {
+        jump * m3_ease((phase - half) / half)
+    };
+    let sweep = (end - start).abs().max(0.1);
+    let step = ((now / (cycle * 5.0)) * 5.0).floor() as i32;
+    let rotation = ((step * 216) % 360) as f32;
+    let base = (now / cycle).fract() * 286.0;
+    let stroke = (radius / 6.0).clamp(1.5, 5.0);
+    let r = (radius - stroke * 0.5).max(1.0);
+    let cap = (180.0 / std::f32::consts::PI) * (stroke / (2.0 * radius));
+    let start_angle = (start + rotation + base - 90.0 + cap).to_radians();
+    let sweep_angle = sweep.to_radians();
     let p = u.painter();
     let col = accent(u);
-    p.circle_stroke(center, radius, Stroke::new(1.0, glass(26)));
-    p.circle_stroke(center, radius * 0.58, Stroke::new(1.0, glass(18)));
-    let pulse = 0.8 + 0.2 * (now * 2.6).sin();
-    p.circle_filled(center, radius * 0.42, col.gamma_multiply(0.10));
-    p.circle_filled(center, radius * 0.22 * pulse, col.gamma_multiply(0.95));
-    p.circle_filled(center, radius * 0.10, WHITE.gamma_multiply(0.9));
-    for (i, (speed, phase, size, orbit)) in [
-        (1.9_f32, 0.0_f32, 0.15_f32, 1.0_f32),
-        (-1.35, 2.1, 0.10, 0.58),
-        (0.95, 4.3, 0.075, 1.0),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let angle = now * speed + phase;
-        let pos = center + Vec2::angled(angle) * radius * *orbit;
-        let twinkle = 0.55 + 0.45 * ((now * 1.8 + i as f32 * 1.7).sin() * 0.5 + 0.5);
-        p.circle_filled(pos, radius * size * 2.4, col.gamma_multiply(0.10 * twinkle));
-        p.circle_filled(pos, radius * size, col.gamma_multiply(twinkle));
-    }
-    for (i, (ox, oy, s)) in [
-        (-0.9_f32, -0.7_f32, 0.045_f32),
-        (0.8, -0.85, 0.035),
-        (0.95, 0.55, 0.04),
-        (-0.75, 0.8, 0.03),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let tw = 0.35 + 0.65 * ((now * 1.3 + i as f32 * 2.1).sin() * 0.5 + 0.5);
-        p.circle_filled(
-            center + vec2(ox * radius, oy * radius),
-            radius * s,
-            WHITE.gamma_multiply(tw * 0.8),
-        );
-    }
+    p.circle_stroke(center, r, Stroke::new(stroke, col.gamma_multiply(0.16)));
+    let segments = ((sweep_angle.abs() / (std::f32::consts::PI / 32.0)).ceil() as usize).clamp(2, 96);
+    let pts: Vec<Pos2> = (0..=segments)
+        .map(|i| {
+            let a = start_angle + sweep_angle * (i as f32 / segments as f32);
+            center + Vec2::angled(a) * r
+        })
+        .collect();
+    let first = pts[0];
+    let last = *pts.last().unwrap();
+    p.add(Shape::line(pts, Stroke::new(stroke, col)));
+    p.circle_filled(first, stroke * 0.5, col);
+    p.circle_filled(last, stroke * 0.5, col);
 }
 
 pub fn loading(u: &mut Ui, text: &str, height: f32) {
     let r = block(u, height);
     let cx = r.center().x;
-    orbit_loader(u, pos2(cx, r.center().y - 18.), 21.);
+    m3_loader(u, pos2(cx, r.center().y - 18.), 21.);
     mid(u, cx, r.center().y + 24., text, 14., false, MUTED);
 }
 

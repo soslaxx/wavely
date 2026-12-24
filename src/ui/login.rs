@@ -1226,7 +1226,7 @@ impl LoginUi {
                         18.,
                         Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                     );
-                    orbit_loader(ui, card.center(), 34.);
+                    m3_loader(ui, card.center(), 34.);
                 }
                 let mut y = card.bottom() + 30.;
                 if let Some(e) = &error {

@@ -136,7 +136,7 @@ fun Clip() {
                             onRelease = { it.player = null },
                         )
                     }
-                    else -> OrbitLoader(Modifier.size(44.dp))
+                    else -> M3Loader(44.dp)
                 }
                 if (cinema && custom == null)
                     Btn(I.FullscreenExit, "Свернуть", mod = Modifier.align(Alignment.TopEnd)) {
